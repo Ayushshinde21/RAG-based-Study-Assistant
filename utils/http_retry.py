@@ -1,8 +1,7 @@
-"""Small, bounded HTTP retry helpers for external transcription services."""
+"""Small, bounded HTTP retry helper for external API calls."""
 
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
-import os
 import time
 
 import requests
@@ -79,16 +78,3 @@ def post_with_retry(
     if last_exception is not None:
         raise last_exception
     raise RuntimeError("HTTP retry loop ended unexpectedly")
-
-
-def provider_max_workers(
-    env_name: str = "SARVAM_MAX_WORKERS",
-    default: int = 3,
-    maximum: int = 8,
-) -> int:
-    """Read a safe, bounded worker count for provider requests."""
-    try:
-        requested = int(os.getenv(env_name, str(default)))
-    except (TypeError, ValueError):
-        requested = default
-    return max(1, min(requested, maximum))

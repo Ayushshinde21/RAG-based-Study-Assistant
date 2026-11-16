@@ -3,7 +3,7 @@ from unittest import mock
 
 import requests
 
-from utils.http_retry import post_with_retry, provider_max_workers
+from utils.http_retry import post_with_retry
 
 
 class FakeResponse:
@@ -75,14 +75,6 @@ class TestPostWithRetry(unittest.TestCase):
 
         self.assertEqual(post.call_count, 2)
         sleep.assert_called_once_with(1.0)
-
-    def test_provider_worker_count_is_bounded_and_configurable(self):
-        with mock.patch.dict("os.environ", {"SARVAM_MAX_WORKERS": "5"}):
-            self.assertEqual(provider_max_workers(), 5)
-        with mock.patch.dict("os.environ", {"SARVAM_MAX_WORKERS": "100"}):
-            self.assertEqual(provider_max_workers(), 8)
-        with mock.patch.dict("os.environ", {"SARVAM_MAX_WORKERS": "invalid"}):
-            self.assertEqual(provider_max_workers(), 3)
 
 
 if __name__ == "__main__":

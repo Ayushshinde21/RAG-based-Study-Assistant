@@ -85,6 +85,12 @@ def initialize_vector_store() -> None:
         if _pg_schema_initialized:
             return
         with postgres_connection() as conn:
+            # Multiple Cloud Run instances may initialize the schema at once.
+            # A transaction-scoped advisory lock serializes the one-time migration.
+            conn.execute(
+                "SELECT pg_advisory_xact_lock(hashtext(%s))",
+                ("study_chunks_sequence_index_v1",),
+            )
             extension = conn.execute(
                 "SELECT extversion FROM pg_extension WHERE extname = 'vector'"
             ).fetchone()
@@ -114,12 +120,74 @@ def initialize_vector_store() -> None:
                     page_content TEXT NOT NULL,
                     metadata JSONB NOT NULL DEFAULT '{{}}'::jsonb,
                     embedding vector({VECTOR_DIMENSIONS}) NOT NULL,
-                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    sequence_index BIGINT
                 )"""
             )
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_study_chunks_collection_owner "
                 "ON study_chunks(collection_name, owner_user_id)"
+            )
+            conn.execute(
+                "ALTER TABLE study_chunks ADD COLUMN IF NOT EXISTS sequence_index BIGINT"
+            )
+            conn.execute("""CREATE TABLE IF NOT EXISTS study_schema_migrations (
+                version TEXT PRIMARY KEY,
+                applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )""")
+            ordering_migration = conn.execute(
+                "SELECT 1 FROM study_schema_migrations WHERE version = %s",
+                ("study_chunks_sequence_index_v1",),
+            ).fetchone()
+            if not ordering_migration:
+                # Legacy rows are reconstructed from source/file/chunk metadata
+                # where possible. Exact cross-file order is not recoverable if
+                # old rows lack those metadata fields.
+                conn.execute("""WITH ordered_chunks AS (
+                    SELECT id,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY collection_name, owner_user_id
+                               ORDER BY
+                                   CASE metadata->>'source_type'
+                                       WHEN 'lecture_transcript' THEN 0
+                                       WHEN 'uploaded_document' THEN 1
+                                       WHEN 'lecturer_material' THEN 2
+                                       ELSE 3
+                                   END,
+                                   COALESCE(metadata->>'filename', metadata->>'source', ''),
+                                   CASE
+                                       WHEN metadata->>'document_chunk' ~ '^[0-9]+$'
+                                           THEN (metadata->>'document_chunk')::BIGINT
+                                       WHEN metadata->>'chunk_id' ~ '^[0-9]+$'
+                                           THEN (metadata->>'chunk_id')::BIGINT
+                                       ELSE 0
+                                   END,
+                                   created_at, id
+                           ) - 1 AS new_sequence_index
+                    FROM study_chunks
+                    WHERE sequence_index IS NULL
+                )
+                UPDATE study_chunks AS target
+                SET sequence_index = ordered_chunks.new_sequence_index
+                FROM ordered_chunks
+                WHERE target.id = ordered_chunks.id""")
+                conn.execute("CREATE SEQUENCE IF NOT EXISTS study_chunks_sequence_index_seq")
+                conn.execute("""SELECT setval(
+                    'study_chunks_sequence_index_seq',
+                    COALESCE((SELECT MAX(sequence_index) FROM study_chunks), 0) + 1,
+                    false
+                )""")
+                conn.execute("""ALTER TABLE study_chunks
+                    ALTER COLUMN sequence_index
+                    SET DEFAULT nextval('study_chunks_sequence_index_seq')""")
+                conn.execute("ALTER TABLE study_chunks ALTER COLUMN sequence_index SET NOT NULL")
+                conn.execute(
+                    "INSERT INTO study_schema_migrations(version) VALUES (%s)",
+                    ("study_chunks_sequence_index_v1",),
+                )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_study_chunks_collection_sequence "
+                "ON study_chunks(collection_name, owner_user_id, sequence_index)"
             )
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_study_chunks_embedding "
@@ -272,7 +340,7 @@ class PostgresVectorStore:
                    FROM study_chunks
                    WHERE collection_name = %s
                      AND owner_user_id IS NOT DISTINCT FROM %s
-                   ORDER BY created_at, id""",
+                   ORDER BY sequence_index, id""",
                 (self.collection_name, self.owner_user_id),
             ).fetchall()
         result = {"ids": [row["id"] for row in rows]}

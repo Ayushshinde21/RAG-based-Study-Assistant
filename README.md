@@ -12,6 +12,8 @@ pinned: false
 
 Campus Study Desk is a lecture-based study assistant. It can transcribe supported recordings, index lecture passages, answer questions using retrieved material, prepare summaries and detailed notes, generate quizzes, and evaluate answers. Outputs can be incomplete or wrong, so check them against the original lecture and the source passages shown by the app.
 
+**Hindi and other non-English audio:** Transcription/translation uses the locally hosted faster-whisper model. Hindi is translated to English with Whisper's `translate` task. This does not require a Sarvam API key or paid speech-transcription/translation API. The model runs on the application machine, so processing uses local CPU/RAM and may take longer for long recordings.
+
 ### Processing videos longer than three hours
 
 For YouTube links, the API now tries available English captions before downloading audio. When `YOUTUBE_ENABLED=0` (the hosted default), caption-only processing is still attempted; if no usable English captions are available, the job returns a clear error rather than attempting an audio download. When audio download is enabled, unavailable captions fall back to transcription. Long English recordings are transcribed in five-minute windows so the application does not decode the entire recording into RAM at once. The progress stage updates while audio is split and transcribed.
@@ -39,3 +41,11 @@ Read `AUTH_AND_DATA_ACCESS.md`, `PHASE5_PART7_CLOUD_RUN.md`, and `LAUNCH_CHECKLI
 ## Account security and role-based data access
 
 See [`AUTH_AND_DATA_ACCESS.md`](AUTH_AND_DATA_ACCESS.md) for account setup, role permissions, local run instructions, and production limitations. Student and faculty lecture ownership and legacy farmer farm-record ownership are checked by the API. Public registration offers Student and Faculty account types; administrator accounts are operator-created. Configure `ADMIN_EMAIL` and `ADMIN_PASSWORD` in an untracked `.env` before starting the server to bootstrap the administrator.
+## Summary and detailed-notes reliability
+
+- Summary and detailed-notes generation uses map-reduce over **all** stored source chunks. Context is split into bounded batches; the lecture tail and uploaded lecturer materials are not silently discarded by a single `[:max_chars]` slice.
+- The context preview helper selects whole representative chunks and keeps beginning/end coverage under its character budget. Uploaded documents retain an `UPLOADED DOCUMENT` label.
+- PostgreSQL chunk reads use a persistent insertion sequence. Existing PostgreSQL rows are migrated using source/file/chunk metadata where available; exact historical cross-file order cannot be recovered when those metadata fields were never stored.
+- Generated summaries and notes are saved in the database with a source-content fingerprint. PostgreSQL shares that cache across app instances. Local SQLite mode writes `study_content.sqlite3`.
+- `MAX_RUNTIME_LECTURES` controls the per-process runtime LRU (default `8`); `MAX_GENERATED_CONTENT_CACHE` controls in-memory generated-content cache entries (default `64`). `LLM_TIMEOUT_SECONDS` defaults to `180`.
+- For `openai/gpt-oss-20b`, the Groq client uses `include_reasoning=false` and a validated `GROQ_REASONING_EFFORT` (`low`, `medium`, or `high`; default `medium`); Groq documents that GPT-OSS does not support `reasoning_format`.

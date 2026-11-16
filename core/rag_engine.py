@@ -1,4 +1,3 @@
-import time
 from langchain_core.documents import Document
 from langchain_community.chat_message_histories import ChatMessageHistory
 
@@ -135,39 +134,9 @@ class RAGEngine:
         print("✅ RAG Engine initialized")
 
     def _invoke_with_retry(self, prompt: str, max_attempts: int = 3):
-        """
-        Call the LLM with retry on transient errors —
-        rate limits (429), server errors (500/502/503), and timeouts.
-        Reads the API's own retry-after when present instead of a flat 60s
-        sleep, and caps waits so one slow retry can't freeze the whole UI.
-        """
-        import re
-
-        transient_markers = ["429", "500", "502", "503", "timeout"]
-
-        for attempt in range(max_attempts):
-            try:
-                return self.llm.invoke(prompt)
-            except Exception as e:
-                err_str = str(e).lower()
-                is_transient = any(m in err_str for m in transient_markers)
-
-                if is_transient and attempt < max_attempts - 1:
-                    wait = 5
-                    retry_after = getattr(getattr(e, "response", None), "headers", {}).get("retry-after")
-                    if retry_after:
-                        try:
-                            wait = min(float(retry_after), 15)
-                        except ValueError:
-                            pass
-                    else:
-                        m = re.search(r"try again in ([\d.]+)s", err_str)
-                        if m:
-                            wait = min(float(m.group(1)), 15)
-                    print(f"⏳ Transient error hit — waiting {wait}s (attempt {attempt+1}/{max_attempts})...")
-                    time.sleep(wait)
-                else:
-                    raise e
+        """Use the shared status-code-aware retry policy for LLM requests."""
+        from core.llm import invoke_with_retry
+        return invoke_with_retry(self.llm, prompt, max_attempts=max_attempts)
 
     def answer_with_sources(self, query: str, use_memory: bool = True):
         """

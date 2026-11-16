@@ -246,7 +246,7 @@ def extract_audio_from_video(video_path: str) -> str:
         "ffmpeg",
         "-i", str(video_path),   # input file
         "-map", "a",             # audio only
-        # Whisper/Sarvam only need mono 16kHz — matches utils/transcriber.py's
+        # The local Whisper model only needs mono 16kHz — matches utils/transcriber.py's
         # chunking format. A smaller file extracts faster and every
         # downstream step (chunking, upload, transcription) is quicker too.
         "-ac", "1",

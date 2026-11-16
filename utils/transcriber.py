@@ -4,8 +4,6 @@ import tempfile
 import subprocess
 import numpy as np
 from faster_whisper import WhisperModel
-from utils.translator import translate_hindi_to_english
-from utils.http_retry import post_with_retry, provider_max_workers
 
 model = WhisperModel("small", device="cpu", compute_type="int8")
 
@@ -111,39 +109,27 @@ def transcribe_english_segments(
 
 
 def transcribe_hindi(audio_path: str) -> str:
-    """Back-compat: plain text only, no timestamps."""
+    """Back-compat: translate Hindi speech to English with local Whisper."""
     segments = transcribe_hindi_segments(audio_path)
     return " ".join(s["text"] for s in segments).strip()
 
 
 def transcribe_hindi_segments(audio_path: str, progress_callback=None) -> list[dict]:
-    """
-    Same as transcribe_hindi but keeps a timestamp per 25-second Sarvam
-    chunk (coarser than Whisper's segment-level timestamps, but still
-    enough to cite "around 14:30" in an answer).
-    """
-    print("📝 Transcribing with Sarvam AI (Hindi)...")
-    hindi_chunks = _sarvam_transcribe_chunks(audio_path, progress_callback=progress_callback)
+    """Translate Hindi audio to English locally with faster-whisper timestamps."""
+    if not os.path.exists(audio_path):
+        raise FileNotFoundError(f"Audio file not found: {audio_path}")
 
-    print("🔄 Translating Hindi → English...")
-    from concurrent.futures import ThreadPoolExecutor, as_completed
-    english_texts = [""] * len(hindi_chunks)
-    with ThreadPoolExecutor(max_workers=6) as ex:
-        futures = {
-            ex.submit(translate_hindi_to_english, chunk["text"]): index
-            for index, chunk in enumerate(hindi_chunks)
-        }
-        for completed, future in enumerate(as_completed(futures), start=1):
-            english_texts[futures[future]] = future.result()
-            _report_progress(progress_callback, f"Translating Hindi segment {completed} of {len(hindi_chunks)}")
+    duration = _get_audio_duration(audio_path)
+    if duration < 1:
+        raise RuntimeError(
+            f"The audio file contains no usable audio ({duration:.1f} seconds). "
+            "The download was probably incomplete. Try again or upload the file."
+        )
 
-    result = [
-        {"start": c["start"], "end": c["end"], "text": text.strip()}
-        for c, text in zip(hindi_chunks, english_texts) if text.strip()
-    ]
-    total_chars = sum(len(s["text"]) for s in result)
-    print(f"✅ Done! ({total_chars} characters, {len(result)} segments)")
-    return result
+    _report_progress(progress_callback, "Translating Hindi speech to English locally with Whisper")
+    return _transcribe_english_in_chunks(
+        audio_path, duration, progress_callback, language="hi", task="translate"
+    )
 
 
 def _get_audio_duration(audio_path: str) -> float:
@@ -242,119 +228,6 @@ def _split_audio(audio_path: str, output_dir: str, chunk_duration: int = 25, pro
     print(f"✂️ Created {len(chunk_paths)} audio chunks")
 
     return chunk_paths
-
-
-def _sarvam_transcribe_single(audio_path: str) -> str:
-    api_key = os.getenv("SARVAM_API_KEY")
-
-    if not api_key:
-        raise ValueError("SARVAM_API_KEY not found in .env")
-
-    url = "https://api.sarvam.ai/speech-to-text"
-
-    with open(audio_path, "rb") as f:
-        audio_bytes = f.read()
-
-    files = {
-        "file": (
-            os.path.basename(audio_path),
-            audio_bytes,
-            "audio/mpeg"
-        )
-    }
-
-    headers = {
-        "api-subscription-key": api_key
-    }
-
-    data = {
-        "language_code": "hi-IN",
-        "model": "saaras:v3",
-        "mode": "transcribe",
-    }
-
-    response = post_with_retry(
-        url,
-        headers=headers,
-        files=files,
-        data=data,
-        timeout=(10, 120),
-        max_attempts=3,
-    )
-
-    if response.status_code != 200:
-        raise RuntimeError(
-            f"Sarvam API error {response.status_code}: {response.text}"
-        )
-
-    result = response.json()
-
-    transcript = result.get("transcript", "").strip()
-
-    if not transcript:
-        raise RuntimeError(
-            f"Sarvam returned an empty transcript: {result}"
-        )
-
-    return transcript
-
-
-def _sarvam_transcribe_chunks(audio_path: str, chunk_duration: int = 25, progress_callback=None) -> list[dict]:
-    """
-    Splits audio into fixed-duration chunks, transcribes each via Sarvam in
-    parallel, and returns them WITH their start/end time (chunk index *
-    chunk_duration). This is the shared building block behind both
-    _sarvam_transcribe() (plain text) and transcribe_hindi_segments()
-    (timestamped).
-    """
-    duration = _get_audio_duration(audio_path)
-
-    if duration <= 30:
-        print("🎙️ Audio is under 30 seconds. Sending directly to Sarvam...")
-        text = _sarvam_transcribe_single(audio_path)
-        return [{"start": 0.0, "end": duration, "text": text}] if text else []
-
-    print(f"🎙️ Long audio detected: {duration / 60:.2f} minutes")
-
-    with tempfile.TemporaryDirectory(prefix="sarvam_chunks_") as temp_dir:
-        chunk_paths = _split_audio(
-            audio_path, temp_dir, chunk_duration=chunk_duration, progress_callback=progress_callback
-        )
-
-        # A 1-hour lecture is ~144 chunks. Calling Sarvam one chunk at a time
-        # made this the slowest single step in the whole pipeline. Chunks are
-        # independent API calls, so run several in parallel; ex.map keeps
-        # results in the original order.
-        from concurrent.futures import ThreadPoolExecutor, as_completed
-
-        print(f"📝 Sending {len(chunk_paths)} chunks to Sarvam (parallel)...")
-        results = [""] * len(chunk_paths)
-        with ThreadPoolExecutor(max_workers=provider_max_workers()) as ex:
-            futures = {
-                ex.submit(_sarvam_transcribe_single, chunk_path): index
-                for index, chunk_path in enumerate(chunk_paths)
-            }
-            for completed, future in enumerate(as_completed(futures), start=1):
-                results[futures[future]] = future.result()
-                _report_progress(progress_callback, f"Transcribing Hindi audio chunk {completed} of {len(chunk_paths)}")
-
-        chunks = [
-            {
-                "start": i * chunk_duration,
-                "end": min((i + 1) * chunk_duration, duration),
-                "text": text,
-            }
-            for i, text in enumerate(results) if text
-        ]
-
-        print(f"✅ Sarvam transcription completed ({len(chunks)} chunks)")
-        return chunks
-
-
-def _sarvam_transcribe(audio_path: str) -> str:
-    """Back-compat: plain combined text, no timestamps."""
-    chunks = _sarvam_transcribe_chunks(audio_path)
-    return " ".join(c["text"] for c in chunks).strip()
 
 
 def transcribe(audio_path: str) -> str:
@@ -466,9 +339,14 @@ def transcribe_with_timestamps(audio_path: str, progress_callback=None) -> list[
     import gc
     gc.collect()
 
-    if lang == "hi" and os.getenv("SARVAM_API_KEY"):
-        _report_progress(progress_callback, "Transcribing Hindi audio in API-sized chunks")
-        return transcribe_hindi_segments(audio_path, progress_callback=progress_callback)
+    if lang == "hi":
+        _report_progress(
+            progress_callback,
+            "Translating Hindi speech to English locally with Whisper",
+        )
+        return _transcribe_english_in_chunks(
+            audio_path, duration, progress_callback, language="hi", task="translate"
+        )
 
     if lang == "en":
         return _transcribe_english_in_chunks(

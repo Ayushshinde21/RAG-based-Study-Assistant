@@ -8,6 +8,7 @@ Run locally:   uvicorn api:app --reload --port 8000
 API docs:      http://127.0.0.1:8000/docs
 """
 import gc
+from collections import OrderedDict
 import json
 import logging
 import os
@@ -258,15 +259,18 @@ def require_lecture_access(lecture_id: str, user: dict) -> dict:
 
 # ── In-memory state (replaces st.session_state) ──────────────────────────────
 JOBS: dict[str, dict] = {}                 # job_id -> progress of a processing run
-RUNTIME: dict[str, dict] = {}              # lecture_id -> {docs, dense, bm25} (shared retrievers)
+RUNTIME: OrderedDict[str, dict] = OrderedDict()  # LRU: lecture_id -> {docs, dense, bm25}
 ENGINES: dict[tuple, object] = {}          # (lecture_id, user_id, session_id) -> isolated RAGEngine
-SUMMARIES: dict[str, str] = {}
-DETAILED_NOTES: dict[str, str] = {}
+SUMMARIES: OrderedDict[str, tuple[str, str]] = OrderedDict()
+DETAILED_NOTES: OrderedDict[str, tuple[str, str]] = OrderedDict()
 PROCESS_LOCK = threading.Semaphore(1)      # one heavy pipeline at a time (protects RAM)
 LOAD_LOCK = threading.Lock()
 TITLE_LOCK = threading.Lock()
 ENGINE_LOCK = threading.RLock()
+RUNTIME_LOCK = threading.RLock()
 MAX_ENGINES = 200
+MAX_RUNTIME_LECTURES = max(1, int(os.getenv("MAX_RUNTIME_LECTURES", "8")))
+MAX_GENERATED_CONTENT_CACHE = max(1, int(os.getenv("MAX_GENERATED_CONTENT_CACHE", "64")))
 
 
 # ── Helpers ──────────────────────────────────────────────────────────────────
@@ -278,16 +282,36 @@ def redact(text) -> str:
     return text
 
 
+def _exception_status_code(exc: Exception) -> int | None:
+    """Read an HTTP status from structured exception fields, never message substrings."""
+    candidates = (exc, getattr(exc, "response", None), getattr(exc, "__cause__", None))
+    for candidate in candidates:
+        if candidate is None:
+            continue
+        status = getattr(candidate, "status_code", None)
+        if status is None:
+            status = getattr(candidate, "status", None)
+        try:
+            if status is not None:
+                return int(status)
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
 def friendly_error(exc: Exception) -> str:
     """Return a safe user-facing message without exposing paths, prompts, or provider details."""
     msg = redact(exc)
     low = msg.lower()
+    status_code = _exception_status_code(exc)
 
-    if "403" in msg or "forbidden" in low:
+    if "forbidden" in low or (status_code == 403 and any(term in low for term in ("download", "youtube", "video"))):
         return "The download was refused (HTTP 403). Try another video, or upload the recording as a file."
-    if "api key" in low or "api_key" in low or "401" in msg or "unauthorized" in low:
+    if status_code == 403:
+        return "The service refused access to this resource. Check permissions and try again."
+    if status_code == 401 or "api key" in low or "api_key" in low or "unauthorized" in low:
         return "The AI service rejected the request. Check the API keys on the server."
-    if "rate limit" in low or "429" in msg or "quota" in low:
+    if status_code == 429 or "rate limit" in low or "quota" in low:
         return "The AI service rate limit was reached. Please wait a moment and try again."
     if "ffmpeg" in low:
         return "Audio processing could not start. Verify that FFmpeg is installed and available on the server."
@@ -348,11 +372,80 @@ def with_title(lecture: dict) -> dict:
     return out
 
 
+def cache_runtime(lecture_id: str, runtime: dict) -> None:
+    """Insert a lecture runtime into the bounded LRU and release evicted engines."""
+    evicted_lecture_ids = []
+    with RUNTIME_LOCK:
+        RUNTIME[str(lecture_id)] = runtime
+        RUNTIME.move_to_end(str(lecture_id))
+        while len(RUNTIME) > MAX_RUNTIME_LECTURES:
+            evicted_id, _ = RUNTIME.popitem(last=False)
+            evicted_lecture_ids.append(evicted_id)
+
+    # Never hold RUNTIME_LOCK while taking ENGINE_LOCK: get_engine can acquire
+    # them in the opposite order when loading a lecture for the first time.
+    if evicted_lecture_ids:
+        with ENGINE_LOCK:
+            for evicted_id in evicted_lecture_ids:
+                for key in [key for key in ENGINES if key[0] == evicted_id]:
+                    ENGINES.pop(key, None)
+
+
+def _get_cached_generated(cache, lecture_id: str, source_hash: str) -> str | None:
+    with RUNTIME_LOCK:
+        item = cache.get(str(lecture_id))
+        if item and item[0] == source_hash:
+            cache.move_to_end(str(lecture_id))
+            return item[1]
+    return None
+
+
+def _set_cached_generated(cache, lecture_id: str, source_hash: str, content: str) -> None:
+    with RUNTIME_LOCK:
+        cache[str(lecture_id)] = (source_hash, content)
+        cache.move_to_end(str(lecture_id))
+        while len(cache) > MAX_GENERATED_CONTENT_CACHE:
+            cache.popitem(last=False)
+
+
+def get_or_generate_content(lecture_id: str, content_kind: str, docs: list, generator,
+                            refresh: bool = False, before_generate=None) -> str:
+    """Read memory/DB cache by source fingerprint, or generate and persist content."""
+    from storage.generated_content import (
+        documents_fingerprint,
+        get_generated_content,
+        save_generated_content,
+    )
+
+    source_hash = documents_fingerprint(docs)
+    cache = SUMMARIES if content_kind == "summary" else DETAILED_NOTES
+    if not refresh:
+        cached = _get_cached_generated(cache, lecture_id, source_hash)
+        if cached is not None:
+            return cached
+        persisted = get_generated_content(lecture_id, content_kind, source_hash)
+        if persisted is not None:
+            _set_cached_generated(cache, lecture_id, source_hash, persisted)
+            return persisted
+
+    if before_generate is not None:
+        before_generate()
+    content = generator(docs)
+    if not content or not str(content).strip():
+        raise RuntimeError(f"Generated {content_kind.replace('_', ' ')} content was empty.")
+    content = str(content)
+    save_generated_content(lecture_id, content_kind, source_hash, content)
+    _set_cached_generated(cache, lecture_id, source_hash, content)
+    return content
+
+
 def get_runtime(lecture_id: str) -> dict:
     """Load a saved lecture's retrievers on first use (same as open_lecture in app.py)."""
-    rt = RUNTIME.get(lecture_id)
-    if rt:
-        return rt
+    with RUNTIME_LOCK:
+        rt = RUNTIME.get(lecture_id)
+        if rt:
+            RUNTIME.move_to_end(lecture_id)
+            return rt
     from core.vector_store import get_lecture, load_vector_store, get_all_docs_from_store, get_dense_retriever
     from core.bm25_index import build_bm25_retriever
 
@@ -360,9 +453,11 @@ def get_runtime(lecture_id: str) -> dict:
     if not lecture:
         raise HTTPException(404, "Lecture not found")
     with LOAD_LOCK:
-        rt = RUNTIME.get(lecture_id)
-        if rt:
-            return rt
+        with RUNTIME_LOCK:
+            rt = RUNTIME.get(lecture_id)
+            if rt:
+                RUNTIME.move_to_end(lecture_id)
+                return rt
         try:
             vs = load_vector_store(
                 lecture["collection_name"],
@@ -376,7 +471,7 @@ def get_runtime(lecture_id: str) -> dict:
             raise
         except Exception as e:
             raise HTTPException(500, f"Couldn't open this lecture. {friendly_error(e)}")
-        RUNTIME[lecture_id] = rt
+        cache_runtime(lecture_id, rt)
     return rt
 
 
@@ -385,9 +480,16 @@ def get_engine(lecture_id: str, session_id: str, user_id: int):
     key = (str(lecture_id), int(user_id), session_id)
     with ENGINE_LOCK:
         eng = ENGINES.get(key)
+        if eng is not None:
+            return eng
+
+    # Loading a runtime may evict other engines. Do it without ENGINE_LOCK so
+    # another request cannot deadlock while waiting for the runtime load lock.
+    rt = get_runtime(lecture_id)
+    from core.rag_engine import RAGEngine
+    with ENGINE_LOCK:
+        eng = ENGINES.get(key)
         if eng is None:
-            from core.rag_engine import RAGEngine
-            rt = get_runtime(lecture_id)
             eng = RAGEngine(rt["dense"], rt["bm25"])
             if len(ENGINES) >= MAX_ENGINES:
                 ENGINES.pop(next(iter(ENGINES)))
@@ -546,7 +648,7 @@ def run_job(
             lecture_id = register_lecture(title=title, collection_name=collection,
                                           num_chunks=len(docs), transcript_path=transcript_path,
                                           owner_user_id=owner_user_id)
-            RUNTIME[lecture_id] = {"docs": docs, "dense": dense, "bm25": bm25}
+            cache_runtime(lecture_id, {"docs": docs, "dense": dense, "bm25": bm25})
 
         finish_job(job_id, status="done", lecture_id=lecture_id, stage="Workspace ready")
     except Exception as e:
@@ -675,11 +777,11 @@ def run_document_job(job_id: str, uploaded_files: list[dict], owner_user_id: int
                 content_type="documents",
                 source_files=indexed_filenames,
             )
-            RUNTIME[lecture_id] = {
+            cache_runtime(lecture_id, {
                 "docs": all_docs,
                 "dense": dense,
                 "bm25": bm25,
-            }
+            })
 
         finish_job(
             job_id,
@@ -698,7 +800,8 @@ def run_document_job(job_id: str, uploaded_files: list[dict], owner_user_id: int
                     delete_collection(collection_name, owner_user_id=owner_user_id)
             except Exception:
                 pass
-            RUNTIME.pop(collection_name, None)
+            with RUNTIME_LOCK:
+                RUNTIME.pop(collection_name, None)
         finish_job(
             job_id,
             status="error",
@@ -1170,9 +1273,12 @@ def remove(lecture_id: str, user: dict = Depends(STUDENT_OR_ADMIN)):
         titles = load_titles()
         if titles.pop(lecture_id, None) is not None:
             save_titles(titles)
-    RUNTIME.pop(lecture_id, None)
-    SUMMARIES.pop(lecture_id, None)
-    DETAILED_NOTES.pop(lecture_id, None)
+    with RUNTIME_LOCK:
+        RUNTIME.pop(lecture_id, None)
+        SUMMARIES.pop(lecture_id, None)
+        DETAILED_NOTES.pop(lecture_id, None)
+    from storage.generated_content import delete_generated_content
+    delete_generated_content(lecture_id)
     with ENGINE_LOCK:
         for key in [k for k in ENGINES if k[0] == lecture_id]:
             ENGINES.pop(key, None)
@@ -1296,29 +1402,31 @@ def reset_chat(
 @app.get("/api/lectures/{lecture_id}/summary")
 def summary(lecture_id: str, refresh: bool = False, user: dict = Depends(STUDENT_OR_ADMIN)):
     require_lecture_access(lecture_id, user)
-    if refresh or lecture_id not in SUMMARIES:
-        enforce_model_request_limit(user["id"])
+    docs = get_runtime(lecture_id)["docs"]
+    try:
         from features.summarizer import summarize
-        docs = get_runtime(lecture_id)["docs"]
-        try:
-            SUMMARIES[lecture_id] = summarize(docs)
-        except Exception as e:
-            raise HTTPException(500, friendly_error(e))
-    return {"summary": SUMMARIES[lecture_id]}
+        cached_or_generated = get_or_generate_content(
+            lecture_id, "summary", docs, summarize, refresh=refresh,
+            before_generate=lambda: enforce_model_request_limit(user["id"]),
+        )
+    except Exception as e:
+        raise HTTPException(500, friendly_error(e))
+    return {"summary": cached_or_generated}
 
 
 @app.get("/api/lectures/{lecture_id}/detailed-notes")
 def detailed_notes(lecture_id: str, refresh: bool = False, user: dict = Depends(STUDENT_OR_ADMIN)):
     require_lecture_access(lecture_id, user)
-    if refresh or lecture_id not in DETAILED_NOTES:
-        enforce_model_request_limit(user["id"])
+    docs = get_runtime(lecture_id)["docs"]
+    try:
         from features.detailed_notes import generate_detailed_notes
-        docs = get_runtime(lecture_id)["docs"]
-        try:
-            DETAILED_NOTES[lecture_id] = generate_detailed_notes(docs)
-        except Exception as e:
-            raise HTTPException(500, friendly_error(e))
-    return {"detailed_notes": DETAILED_NOTES[lecture_id]}
+        cached_or_generated = get_or_generate_content(
+            lecture_id, "detailed_notes", docs, generate_detailed_notes, refresh=refresh,
+            before_generate=lambda: enforce_model_request_limit(user["id"]),
+        )
+    except Exception as e:
+        raise HTTPException(500, friendly_error(e))
+    return {"detailed_notes": cached_or_generated}
 
 
 class QuizRequest(BaseModel):

@@ -40,6 +40,7 @@ playwright-report/
 *.db
 *.sqlite
 *.sqlite3
+study_content.sqlite3
 *.db-wal
 *.db-shm
 *.sqlite-wal

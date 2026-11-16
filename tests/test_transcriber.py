@@ -37,15 +37,18 @@ class TestTranscribeRouting(unittest.TestCase):
         ]):
             self.assertEqual(self.t.transcribe(self.audio.name), "hello world")
 
-    def test_hindi_uses_sarvam_path(self):
-        with mock.patch.dict(os.environ, {"SARVAM_API_KEY": "test-key"}), \
+    def test_hindi_always_uses_local_whisper_even_if_sarvam_key_is_set(self):
+        expected = [{"start": 0, "end": 20, "text": "translated locally"}]
+        with mock.patch.dict(os.environ, {"SARVAM_API_KEY": "stale-paid-key"}), \
              mock.patch.object(self.t, "_get_audio_duration", return_value=60), \
              mock.patch.object(self.t, "load_audio_window", return_value=np.ones(16000, dtype=np.float32)), \
              mock.patch.object(self.t, "detect_language", return_value="hi"), \
-             mock.patch.object(self.t, "transcribe_hindi_segments", return_value=[{"start": 0, "end": 20, "text": "translated"}]) as hindi:
+             mock.patch.object(self.t, "_transcribe_english_in_chunks", return_value=expected) as local_translate:
             result = self.t.transcribe_with_timestamps(self.audio.name)
-        self.assertEqual(result[0]["text"], "translated")
-        hindi.assert_called_once_with(self.audio.name, progress_callback=None)
+        self.assertEqual(result, expected)
+        local_translate.assert_called_once_with(
+            self.audio.name, 60, None, language="hi", task="translate"
+        )
 
     def test_other_language_uses_local_whisper_translation_task(self):
         expected = [{"start": 0, "end": 1, "text": "translated to English"}]
@@ -71,15 +74,25 @@ class TestTranscribeRouting(unittest.TestCase):
             self.audio.name, 60, None, language="en", task="transcribe"
         )
 
-    def test_hindi_without_sarvam_key_uses_local_whisper_translation(self):
+    def test_hindi_uses_local_whisper_when_no_provider_key_is_configured(self):
         expected = [{"start": 0, "end": 1, "text": "Hindi speech translated to English"}]
-        getenv = lambda key, default=None: None if key == "SARVAM_API_KEY" else default
-        with mock.patch.object(self.t, "_get_audio_duration", return_value=60), \
+        with mock.patch.dict(os.environ, {}, clear=True), \
+             mock.patch.object(self.t, "_get_audio_duration", return_value=60), \
              mock.patch.object(self.t, "load_audio_window", return_value=np.ones(16000, dtype=np.float32)), \
              mock.patch.object(self.t, "detect_language", return_value="hi"), \
-             mock.patch.object(self.t.os, "getenv", side_effect=getenv), \
              mock.patch.object(self.t, "_transcribe_english_in_chunks", return_value=expected) as translate:
             result = self.t.transcribe_with_timestamps(self.audio.name)
+        self.assertEqual(result, expected)
+        translate.assert_called_once_with(
+            self.audio.name, 60, None, language="hi", task="translate"
+        )
+
+    def test_hindi_compatibility_helper_uses_local_whisper(self):
+        expected = [{"start": 0, "end": 20, "text": "translated locally"}]
+        with mock.patch.object(self.t.os.path, "exists", return_value=True), \
+             mock.patch.object(self.t, "_get_audio_duration", return_value=60), \
+             mock.patch.object(self.t, "_transcribe_english_in_chunks", return_value=expected) as translate:
+            result = self.t.transcribe_hindi_segments(self.audio.name)
         self.assertEqual(result, expected)
         translate.assert_called_once_with(
             self.audio.name, 60, None, language="hi", task="translate"
