@@ -1,3 +1,6 @@
+import os
+import time
+
 from langchain_core.documents import Document
 from langchain_community.chat_message_histories import ChatMessageHistory
 
@@ -9,7 +12,7 @@ MEMORY_WINDOW = 10
 
 def get_llm():
     from core.llm import get_groq_llm
-    return get_groq_llm()
+    return get_groq_llm(task="chat")
 
 
 # ── Memory ────────────────────────────────────────────────────────────────────
@@ -118,6 +121,43 @@ ANSWER STRUCTURE AND READABILITY
 --- ANSWER ---"""
 
 
+def build_token_bounded_prompt(
+    query: str,
+    context_docs: list[Document],
+    chat_history: str,
+    preferences: dict | None = None,
+) -> str:
+    """Keep interactive RAG prompts inside the shared model token budget."""
+    try:
+        max_prompt_chars = max(5_000, min(16_000, int(os.getenv("GROQ_CHAT_MAX_PROMPT_CHARS", "12_000"))))
+    except (TypeError, ValueError):
+        max_prompt_chars = 12_000
+
+    bounded_history = (chat_history or "")[-1_500:]
+    base_prompt = build_prompt(query, [], bounded_history, preferences)
+    placeholder = "No lecture excerpts were retrieved."
+    context_budget = max(0, max_prompt_chars - len(base_prompt) + len(placeholder) - 250)
+
+    selected_docs = []
+    source_docs = list(context_docs or [])[:5]
+    per_doc_budget = max(0, context_budget // max(1, len(source_docs)))
+    for doc in source_docs:
+        if per_doc_budget <= 100:
+            break
+        selected_docs.append(Document(
+            page_content=(doc.page_content or "")[:per_doc_budget],
+            metadata=dict(doc.metadata or {}),
+        ))
+
+    prompt = build_prompt(query, selected_docs, bounded_history, preferences)
+    if len(prompt) > max_prompt_chars:
+        overflow = len(prompt) - max_prompt_chars
+        keep_history_chars = max(0, len(bounded_history) - overflow)
+        bounded_history = bounded_history[-keep_history_chars:] if keep_history_chars else ""
+        prompt = build_prompt(query, selected_docs, bounded_history, preferences)
+    return prompt
+
+
 # ── Main RAG function ─────────────────────────────────────────────────────────
 
 class RAGEngine:
@@ -170,7 +210,7 @@ class RAGEngine:
                 chat_history += f"{role}: {msg.content}\n"
 
         # Step 4 — Build prompt
-        prompt = build_prompt(query, reranked, chat_history)
+        prompt = build_token_bounded_prompt(query, reranked, chat_history)
 
         # Step 5 — Generate answer (with retry)
         print("🤖 Generating answer...")
@@ -205,8 +245,10 @@ class RAGEngine:
         from core.hybrid_retriever import hybrid_retrieve
         from core.reranker import rerank
 
+        retrieval_started = time.perf_counter()
         retrieved = hybrid_retrieve(query, self.dense_retriever, self.bm25_retriever, top_n=10)
         reranked = rerank(query, retrieved, top_n=5)
+        retrieval_seconds = time.perf_counter() - retrieval_started
 
         chat_history = ""
         if use_memory:
@@ -215,16 +257,33 @@ class RAGEngine:
                 role = "Student" if msg.type == "human" else "Assistant"
                 chat_history += f"{role}: {msg.content}\n"
 
-        prompt = build_prompt(query, reranked, chat_history, preferences)
+        prompt = build_token_bounded_prompt(query, reranked, chat_history, preferences)
+        prompt_ready_seconds = time.perf_counter()
+        print(
+            f"[PERF] Chat preparation: retrieval+rerank={retrieval_seconds:.2f}s, "
+            f"prompt-build={prompt_ready_seconds - retrieval_started - retrieval_seconds:.2f}s"
+        )
 
         def token_generator():
-            from core.llm import stream_chunk_text
-            for chunk in self.llm.stream(prompt):
-                # Do not call response_text() here: it strips each chunk and
-                # removes spaces at chunk boundaries, producing "joinedwords".
-                text = stream_chunk_text(chunk)
-                if text:
-                    yield text
+            from core.llm import stream_chunk_text, stream_with_budget
+            stream_started = time.perf_counter()
+            first_token_logged = False
+            try:
+                for chunk in stream_with_budget(
+                    self.llm,
+                    prompt,
+                    max_output_tokens=int(os.getenv("CHAT_MAX_OUTPUT_TOKENS", "900")),
+                ):
+                    # Do not call response_text() here: it strips each chunk and
+                    # removes spaces at chunk boundaries, producing "joinedwords".
+                    text = stream_chunk_text(chunk)
+                    if text:
+                        if not first_token_logged:
+                            print(f"[PERF] Chat first token: {time.perf_counter() - stream_started:.2f}s after stream start")
+                            first_token_logged = True
+                        yield text
+            finally:
+                print(f"[PERF] Chat stream duration: {time.perf_counter() - stream_started:.2f}s")
 
         def save_fn(full_answer: str):
             if use_memory:

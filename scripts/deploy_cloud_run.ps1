@@ -10,10 +10,14 @@ param(
     [string]$ServiceName = "campus-study-desk",
     [string]$DbPasswordSecret = "study-assistant-db-password",
     [string]$GroqApiKeySecret = "study-assistant-groq-api-key",
+    [string]$GeminiApiKeySecret = "",
     [string]$AdminPasswordSecret = "study-assistant-admin-password",
     [string]$ServiceAccount = "",
     [string]$Memory = "8Gi",
-    [string]$Cpu = "4"
+    [string]$Cpu = "4",
+    [int]$Concurrency = 20,
+    [int]$MinInstances = 1,
+    [int]$MaxInstances = 1
 )
 
 $ErrorActionPreference = "Stop"
@@ -81,14 +85,48 @@ $envVars = @(
     "YOUTUBE_ENABLED=0",
     "MAX_UPLOAD_MB=30",
     "WARMUP=1",
-    "ADMIN_EMAIL=$AdminEmail"
+    "AI_PROVIDER=auto",
+    "GEMINI_MODEL=gemini-3.8-flash",
+    "GEMINI_SUMMARY_MODEL=gemini-3.8-flash",
+    "GEMINI_DETAILED_NOTES_MODEL=gemini-3.8-flash",
+    "GEMINI_LECTURE_MAP_MODEL=gemini-3.8-flash",
+    "GEMINI_THINKING_LEVEL=low",
+    "GEMINI_TPM_BUDGET=120000",
+    "GEMINI_TPD_BUDGET=1000000",
+    "GEMINI_RPM_BUDGET=5",
+    "GEMINI_RPD_BUDGET=100",
+    "GEMINI_QUEUE_WAIT_SECONDS=120",
+    "GEMINI_MAX_INFLIGHT_REQUESTS=2",
+    "GEMINI_MAP_MAX_INPUT_CHARS=200000",
+    "GEMINI_MAP_OUTPUT_TOKENS=7000",
+    "GEMINI_SUMMARY_OUTPUT_TOKENS=2500",
+    "GEMINI_DETAILED_NOTES_OUTPUT_TOKENS=6500",
+    "PREGENERATE_STUDY_MATERIAL=1",
+    "ADMIN_EMAIL=$AdminEmail",
+    "GENERATION_JOB_WORKER_ENABLED=1",
+    "GENERATION_JOB_POLL_SECONDS=1.5",
+    "GENERATION_JOB_LEASE_SECONDS=300",
+    "GENERATION_MAX_CONCURRENT_JOBS=2",
+    "GENERATION_MAX_ACTIVE_JOBS_PER_USER=3",
+    "GENERATION_MAX_ACTIVE_JOBS_TOTAL=30",
+    "GROQ_DISTRIBUTED_LIMITER=1",
+    "GROQ_TPM_BUDGET=6000",
+    "GROQ_TPD_BUDGET=180000",
+    "GROQ_RPM_BUDGET=24",
+    "GROQ_RPD_BUDGET=800",
+    "GROQ_QUEUE_WAIT_SECONDS=1800",
+    "GROQ_DEFAULT_MAX_OUTPUT_TOKENS=900",
+    "DETAILED_NOTES_BATCH_CHARS=14000"
 ) -join ","
 
-$secrets = @(
-    "DB_PASSWORD=$DbPasswordSecret`:latest",
-    "GROQ_API_KEY=$GroqApiKeySecret`:latest",
-    "ADMIN_PASSWORD=$AdminPasswordSecret`:latest"
-) -join ","
+$secretBindings = [System.Collections.Generic.List[string]]::new()
+[void]$secretBindings.Add("DB_PASSWORD=$DbPasswordSecret`:latest")
+[void]$secretBindings.Add("GROQ_API_KEY=$GroqApiKeySecret`:latest")
+[void]$secretBindings.Add("ADMIN_PASSWORD=$AdminPasswordSecret`:latest")
+if (-not [string]::IsNullOrWhiteSpace($GeminiApiKeySecret)) {
+    [void]$secretBindings.Add("GEMINI_API_KEY=$GeminiApiKeySecret`:latest")
+}
+$secrets = $secretBindings -join ","
 
 $deployArgs = @(
     "run", "deploy", $ServiceName,
@@ -103,16 +141,23 @@ $deployArgs = @(
     "--memory", $Memory,
     "--cpu", $Cpu,
     "--timeout", "3600",
-    "--concurrency", "1",
-    "--min", "1",
-    "--max", "1"
+    "--concurrency", [string]$Concurrency,
+    "--min", [string]$MinInstances,
+    "--max", [string]$MaxInstances,
+    "--no-cpu-throttling"
 )
 
 if ($ServiceAccount) {
     $deployArgs += @("--service-account", $ServiceAccount)
 }
 
-Write-Host "Deploying a single-instance staging revision..."
+Write-Host "Deploying a background-generation revision (PostgreSQL-backed queue and provider-aware model routing)..."
+if ([string]::IsNullOrWhiteSpace($GeminiApiKeySecret)) {
+    Write-Warning "Gemini is not connected for this revision. Summary and Notes will use the Groq fallback until a Gemini secret is supplied on a later deployment."
+} else {
+    Write-Host "Gemini API key will be loaded from Secret Manager secret '$GeminiApiKeySecret'."
+}
+Write-Warning "--no-cpu-throttling keeps the background worker alive between HTTP requests and can increase Cloud Run compute charges."
 Invoke-Gcloud $deployArgs
 
 Write-Host "Deployment command completed. Check the Cloud Run URL and /api/health before migrating production data."

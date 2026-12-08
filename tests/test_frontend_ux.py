@@ -64,5 +64,16 @@ class TestFrontendChatExperience(unittest.TestCase):
         self.assertIn('@media (prefers-reduced-motion: reduce)', STYLES)
 
 
+class TestLocalGenerationNetworking(unittest.TestCase):
+    def test_live_server_frontend_uses_local_fastapi_port(self):
+        self.assertIn('["5500"]', SCRIPT)
+        self.assertIn(':8000`', SCRIPT)
+
+    def test_generation_polling_retries_transient_local_api_failures(self):
+        self.assertIn('error.status = res.status', SCRIPT)
+        self.assertIn('statusFailures >= 60', SCRIPT)
+        self.assertIn('startGenerationJobWithRetry', SCRIPT)
+
+
 if __name__ == "__main__":
     unittest.main()

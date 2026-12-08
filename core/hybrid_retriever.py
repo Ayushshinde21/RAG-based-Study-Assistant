@@ -1,3 +1,5 @@
+from concurrent.futures import ThreadPoolExecutor
+
 from langchain_core.documents import Document
 from langchain_community.retrievers import BM25Retriever
 from langchain_chroma import Chroma
@@ -60,9 +62,13 @@ def hybrid_retrieve(
     """
     print(f"🔍 Retrieving for: '{query}'")
 
-    # get results from both
-    dense_results  = dense_retriever.invoke(query)
-    bm25_results   = bm25_retriever.invoke(query)
+    # Dense and keyword retrieval are independent read-only operations. Run
+    # them concurrently to reduce interactive chat retrieval latency.
+    with ThreadPoolExecutor(max_workers=2, thread_name_prefix="chat-retrieval") as pool:
+        dense_future = pool.submit(dense_retriever.invoke, query)
+        bm25_future = pool.submit(bm25_retriever.invoke, query)
+        dense_results = dense_future.result()
+        bm25_results = bm25_future.result()
 
     print(f"   Dense results : {len(dense_results)}")
     print(f"   BM25 results  : {len(bm25_results)}")

@@ -104,10 +104,10 @@ The script creates two temporary student accounts, sessions, farms, and owner-sc
 ## Cloud Run staging deployment
 
 1. Create a Cloud SQL PostgreSQL instance and database. Enable the `vector` extension as described above.
-2. Create Secret Manager secrets for the database password, Groq API key, and initial administrator password. The administrator password must be at least 12 characters.
+2. Create Secret Manager secrets for the database password, Groq API key, and initial administrator password. The administrator password must be at least 12 characters. To enable Gemini for Summary and Detailed Notes, also create a `study-assistant-gemini-api-key` secret and pass `-GeminiApiKeySecret study-assistant-gemini-api-key` to the deploy script.
 3. Grant the Cloud Run service identity `roles/cloudsql.client` and `roles/secretmanager.secretAccessor`. Grant the deploy/build identity the Cloud Build and Artifact Registry permissions required by your organization.
 4. Run `scripts/deploy_cloud_run.ps1` from the project root. Supply the project, Artifact Registry repository, SQL instance connection name, database user/name, and admin email.
-5. Check the service URL and `/api/health`. The response should report `database.backend=postgres`, `database.status=connected`, and `vector_store_backend=postgres`.
+5. Check the service URL and `/api/health`. The response should report `database.backend=postgres`, `database.status=connected`, and `vector_store_backend=postgres`. The deployment script defaults to one Cloud Run instance because Gemini's request limiter is process-local. Increase the maximum only after a shared Gemini quota limiter is implemented.
 6. Run account, ownership, upload, chat, source-citation, summary, detailed-notes, quiz, and deletion smoke tests before routing real student traffic.
 
 The script creates a staging-oriented revision with one minimum and one maximum configured instance, request concurrency one, and a 60-minute request timeout. This is intentionally conservative for the app's CPU- and memory-heavy model workloads. It can incur idle-instance charges. Cloud Run's maximum-instance setting is a scaling limit, not a strict distributed lock or a substitute for shared job execution.

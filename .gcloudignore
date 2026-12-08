@@ -23,5 +23,4 @@ auth.sqlite3-wal
 uploads/
 tests/
 old/
-app.py
 *.zip

@@ -179,7 +179,7 @@ class TestAccessControl(unittest.TestCase):
             (record for record in records if record["id"] == lecture_id), None
         )
         fake_summarizer = type("FakeSummarizer", (), {})()
-        fake_summarizer.summarize = lambda docs: "summary for owned lecture"
+        fake_summarizer.summarize = lambda docs, **kwargs: "summary for owned lecture"
 
         with mock.patch.dict(
             sys.modules,

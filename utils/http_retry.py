@@ -78,3 +78,14 @@ def post_with_retry(
     if last_exception is not None:
         raise last_exception
     raise RuntimeError("HTTP retry loop ended unexpectedly")
+
+def provider_max_workers() -> int:
+    """Return a conservative worker count for independent translation requests."""
+    import os
+
+    try:
+        configured = int(os.getenv("SARVAM_TRANSLATE_MAX_WORKERS", "4"))
+    except (TypeError, ValueError):
+        configured = 4
+    return max(1, min(configured, 8))
+

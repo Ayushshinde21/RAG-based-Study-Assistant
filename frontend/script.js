@@ -1,4 +1,8 @@
-const API = window.API_BASE || "";
+const configuredApiBase = String(window.API_BASE || "").trim();
+const localApiBase = ["5500"].includes(window.location.port)
+  ? `${window.location.protocol}//${window.location.hostname || "127.0.0.1"}:8000`
+  : "";
+const API = configuredApiBase || localApiBase;
 const $ = (s) => document.querySelector(s);
 // localStorage can throw (private mode, blocked cookies, quota). Never let that break the app.
 const store = {
@@ -378,12 +382,107 @@ async function api(path, opts = {}) {
       updateShell();
       renderAuthScreen("login", "Your session expired. Sign in again.");
     }
-    throw new Error(d);
+    const error = new Error(d);
+    error.status = res.status;
+    const retryAfter = Number(res.headers.get("Retry-After"));
+    error.retryAfterMs = Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : 0;
+    throw error;
   }
   return res.json();
 }
 const send = (method, path, body) => api(path, { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}) });
 const post = (p, b) => send("POST", p, b);
+
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const isTransientGenerationError = (error) =>
+  !Number.isInteger(error?.status) || [408, 425, 500, 502, 503, 504].includes(error.status);
+const generationRetryDelay = (error, attempt) =>
+  Math.max(error?.retryAfterMs || 0, Math.min(8000, 750 * (2 ** Math.min(attempt, 4))));
+
+async function startGenerationJobWithRetry(startPath, body) {
+  let lastError;
+  for (let attempt = 0; attempt < 7; attempt += 1) {
+    try {
+      return await post(startPath, body || {});
+    } catch (error) {
+      lastError = error;
+      if (!isTransientGenerationError(error) || attempt === 6) throw error;
+      await wait(generationRetryDelay(error, attempt));
+    }
+  }
+  throw lastError || new Error("Could not submit the generation job.");
+}
+
+async function runGenerationJob(startPath, body, { onProgress = () => {}, alive = () => true } = {}) {
+  // Job creation is deduplicated by the API, so retrying a lost 503 response
+  // cannot create multiple active jobs for the same lecture and feature.
+  const started = await startGenerationJobWithRetry(startPath, body);
+  const jobId = started.job_id;
+  if (!jobId) throw new Error("The server did not return a generation job ID.");
+
+  const deadline = Date.now() + 60 * 60 * 1000;
+  let delay = 1200;
+  let statusFailures = 0;
+  let partialOffset = 0;
+  let partialBuffer = "";
+  while (Date.now() < deadline && alive()) {
+    await wait(delay);
+    if (!alive()) return null;
+
+    let job;
+    try {
+      job = await api(`/generation-jobs/${encodeURIComponent(jobId)}?partial_after=${partialOffset}`);
+      statusFailures = 0;
+      if (job.partial_reset) {
+        partialBuffer = "";
+        partialOffset = 0;
+      }
+      if (typeof job.partial_delta === "string" && job.partial_delta) {
+        partialBuffer += job.partial_delta;
+      }
+      if (Number.isFinite(Number(job.partial_length))) {
+        partialOffset = Math.max(0, Number(job.partial_length));
+      }
+      job.partial = partialBuffer;
+    } catch (error) {
+      if (!isTransientGenerationError(error)) throw error;
+      statusFailures += 1;
+      // A transient local API restart or short SQLite lock must not make the
+      // browser abandon a valid background generation job after five polls.
+      if (statusFailures >= 60) {
+        throw new Error(`The local API has not responded for several minutes. Your generation job ${jobId} remains saved; reopen this feature to resume checking it.`);
+      }
+      delay = generationRetryDelay(error, statusFailures);
+      continue;
+    }
+
+    onProgress(job);
+    if (job.status === "done") return job.result || {};
+    if (job.status === "error") throw new Error(job.error || "The AI generation job failed. Please retry.");
+    if (!new Set(["queued", "running"]).has(job.status)) {
+      throw new Error("The server returned an unknown generation-job status.");
+    }
+    delay = job.status === "queued" ? 2500 : 1500;
+  }
+  if (!alive()) return null;
+  throw new Error(`Generation is still running (job ${jobId}). Reopen this feature to check its status; completed sections will be reused.`);
+}
+
+function updateGenerationProgress(el, job) {
+  if (!el || !el.isConnected) return;
+  const stage = el.querySelector("[data-generation-stage]");
+  const bar = el.querySelector("[data-generation-progress]");
+  const percent = el.querySelector("[data-generation-percent]");
+  if (stage) stage.textContent = job.stage || (job.status === "queued" ? "Waiting in the AI queue" : "Generating study material");
+  if (bar) bar.style.width = `${Math.max(2, Math.min(100, Number(job.progress) || 0))}%`;
+  if (percent) percent.textContent = job.status === "queued" ? "Queued" : `${Math.max(0, Math.min(100, Number(job.progress) || 0))}%`;
+  const partial = el.querySelector("[data-generation-partial]");
+  if (partial && typeof job.partial === "string" && job.partial.trim()) {
+    partial.hidden = false;
+    partial.textContent = job.partial;
+    partial.scrollTop = partial.scrollHeight;
+  }
+}
 
 function toast(msg) {
   const t = $("#toast");
@@ -1375,20 +1474,48 @@ function viewLibrary() {
   };
   draw();
   $("#list").onclick = async (e) => {
-    const { ren, del } = e.target.dataset;
+    const action = e.target.closest?.("[data-ren], [data-del]");
+    if (!action || !$("#list").contains(action)) return;
+    const { ren, del } = action.dataset;
+
     try {
       if (ren) {
         const t = prompt("New title", lectures.find((l) => l.id === ren)?.title);
-        if (t && t.trim()) { await send("PATCH", "/lectures/" + ren, { title: t.trim() }); route(); }
+        if (t && t.trim()) {
+          await send("PATCH", "/lectures/" + encodeURIComponent(ren), { title: t.trim() });
+          await route();
+        }
+        return;
       }
-      if (del && confirm("Delete this lecture and its search index? This can't be undone.")) {
-        await send("DELETE", "/lectures/" + del);
-        store.remove(chatKey(del));
-        delete chats[del];
-        if (current === del) { current = null; store.remove("lecture"); }
-        route();
+
+      if (del) {
+        if (!confirm("Delete this lecture and its search index? This can't be undone.")) return;
+        const originalLabel = action.textContent;
+        action.disabled = true;
+        action.textContent = "Deleting…";
+
+        try {
+          await api("/lectures/" + encodeURIComponent(del), { method: "DELETE" });
+          lectures = lectures.filter((lecture) => lecture.id !== del);
+          store.remove(chatKey(del));
+          delete chats[del];
+          if (current === del) {
+            current = null;
+            store.remove("lecture");
+          }
+          toast("Lecture deleted successfully");
+          await route();
+        } catch (err) {
+          if (action.isConnected) {
+            action.disabled = false;
+            action.textContent = originalLabel;
+          }
+          throw err;
+        }
       }
-    } catch (err) { toast(err.message); }
+    } catch (err) {
+      toast(err.message || "The requested action could not be completed.");
+    }
   };
 }
 
@@ -1810,13 +1937,18 @@ function tabSummary(el, alive = () => true) {
     el.innerHTML = `
       <section class="summary-loading-card">
         <div class="summary-loading-icon"><span class="processing-spinner"></span></div>
-        <div><strong>${refresh ? "Refreshing your study notes" : "Preparing your study notes"}</strong><p>Organising the lecture into a clear, easy-to-review summary…</p></div>
+        <div><strong>${refresh ? "Refreshing your study notes" : "Preparing your study notes"}</strong><p data-generation-stage>Submitting your summary to the background generation queue…</p><div class="generation-progress-track"><div data-generation-progress></div></div><span class="generation-progress-label" data-generation-percent>Queued</span></div>
+        <pre class="generation-partial-output" data-generation-partial hidden aria-live="polite"></pre>
         <div class="summary-skeleton"><i></i><i></i><i></i><i></i></div>
       </section>`;
     try {
-      const { summary } = await api(`/lectures/${lectureId}/summary${refresh ? "?refresh=true" : ""}`);
-      if (stale()) return;
-      const text = String(summary || "").trim();
+      const result = await runGenerationJob(
+        `/lectures/${lectureId}/summary/jobs`,
+        { refresh },
+        { alive: () => !stale(), onProgress: (job) => updateGenerationProgress(el, job) },
+      );
+      if (stale() || !result) return;
+      const text = String(result.summary || "").trim();
       const words = text ? text.match(/\S+/g).length : 0;
       const readingMinutes = Math.max(1, Math.ceil(words / 220));
       const sections = extractSummarySections(text);
@@ -1885,13 +2017,18 @@ function tabDetailedNotes(el, alive = () => true) {
     el.innerHTML = `
       <section class="summary-loading-card">
         <div class="summary-loading-icon"><span class="processing-spinner"></span></div>
-        <div><strong>${refresh ? "Refreshing detailed notes" : "Building detailed lecture notes"}</strong><p>Connecting the lecture's concepts into a fuller, step-by-step study guide…</p></div>
+        <div><strong>${refresh ? "Refreshing detailed notes" : "Building detailed lecture notes"}</strong><p data-generation-stage>Submitting detailed notes to the background generation queue…</p><div class="generation-progress-track"><div data-generation-progress></div></div><span class="generation-progress-label" data-generation-percent>Queued</span></div>
+        <pre class="generation-partial-output" data-generation-partial hidden aria-live="polite"></pre>
         <div class="summary-skeleton"><i></i><i></i><i></i><i></i></div>
       </section>`;
     try {
-      const { detailed_notes: result } = await api(`/lectures/${lectureId}/detailed-notes${refresh ? "?refresh=true" : ""}`);
-      if (stale()) return;
-      const text = String(result || "").trim();
+      const result = await runGenerationJob(
+        `/lectures/${lectureId}/detailed-notes/jobs`,
+        { refresh },
+        { alive: () => !stale(), onProgress: (job) => updateGenerationProgress(el, job) },
+      );
+      if (stale() || !result) return;
+      const text = String(result.detailed_notes || "").trim();
       const words = text ? text.match(/\S+/g).length : 0;
       const readingMinutes = Math.max(1, Math.ceil(words / 220));
       const sections = extractSummarySections(text);
@@ -1964,10 +2101,15 @@ function tabQuiz(el, alive = () => true) {
   };
   gen.onclick = async () => {
     gen.disabled = true;
-    out.innerHTML = `<p class="empty">Generating questions...</p>`;
+    out.innerHTML = `<section class="summary-loading-card"><div class="summary-loading-icon"><span class="processing-spinner"></span></div><div><strong>Generating your quiz</strong><p data-generation-stage>Submitting quiz to the background generation queue…</p><div class="generation-progress-track"><div data-generation-progress></div></div><span class="generation-progress-label" data-generation-percent>Queued</span></div></section>`;
     try {
-      const { questions } = await post(`/lectures/${lectureId}/quiz`, { num_questions: +count.value });
-      if (!alive()) return;
+      const result = await runGenerationJob(
+        `/lectures/${lectureId}/quiz/jobs`,
+        { num_questions: +count.value, refresh: false },
+        { alive, onProgress: (job) => updateGenerationProgress(out, job) },
+      );
+      if (!alive() || !result) return;
+      const questions = result.questions || [];
       renderQuiz(out, questions.filter((q) => q.question && q.options && q.answer));
     } catch (e) {
       if (alive()) out.innerHTML = `<p class="err">${esc(e.message)}</p>`;

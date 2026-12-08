@@ -1,11 +1,18 @@
 import json
 
-from core.llm import get_groq_llm, response_text
+from core.llm import (
+    TokenBudgetError,
+    get_groq_llm,
+    invoke_with_retry,
+    prompt_fits_token_budget,
+    response_text,
+)
+from features.summarizer import build_context_text
 from langchain_core.documents import Document
 
 
 def get_llm(*, response_mime_type: str | None = None):
-    return get_groq_llm(response_mime_type=response_mime_type)
+    return get_groq_llm(response_mime_type=response_mime_type, task="quiz")
 
 
 def build_quiz_prompt(lecture_text: str, num_questions: int) -> str:
@@ -43,21 +50,43 @@ Use only information supported by the lecture content. Make the wrong options pl
 --- JSON OUTPUT ---"""
 
 
-def generate_quiz(docs: list[Document], num_questions: int = 5, max_chunks: int = 15) -> list[dict]:
+def generate_quiz(
+    docs: list[Document],
+    num_questions: int = 5,
+    max_chunks: int = 15,
+    *,
+    on_progress=None,
+) -> list[dict]:
     if not docs:
         raise ValueError("No documents to generate quiz from")
 
-    docs_to_use = docs[:max_chunks] if len(docs) > max_chunks else docs
-    full_text = "\n\n".join([doc.page_content for doc in docs_to_use])
-
-    max_chars = 10000
-    if len(full_text) > max_chars:
-        full_text = full_text[:max_chars]
-
-    prompt = build_quiz_prompt(full_text, num_questions)
+    output_tokens = min(2_000, 300 + num_questions * 160)
+    # Select across the entire lecture, not just its opening chunks. If the
+    # resulting complete request is too large, lower the sample count while
+    # keeping the selection distributed from beginning to end.
+    max_chunks = max(1, int(max_chunks))
+    prompt = ""
+    for sample_count in range(min(max_chunks, len(docs)), 0, -1):
+        candidate = build_context_text(docs, max_chunks=sample_count, max_chars=6_000)
+        candidate_prompt = build_quiz_prompt(candidate, num_questions)
+        if candidate and prompt_fits_token_budget(candidate_prompt, output_tokens):
+            prompt = candidate_prompt
+            break
+    if not prompt:
+        raise TokenBudgetError(
+            "The quiz request cannot fit the configured Groq token budget, even with "
+            "one representative lecture chunk. Reduce the number of questions or "
+            "increase the safety budget only when your provider quota allows it."
+        )
 
     llm = get_llm(response_mime_type="application/json")
-    response = llm.invoke(prompt)
+    if on_progress:
+        on_progress("Generating quiz questions from the lecture", 45)
+    response = invoke_with_retry(
+        llm,
+        prompt,
+        max_output_tokens=output_tokens,
+    )
     raw = response_text(response)
     if not raw:
         print("⚠️ Quiz generator returned an empty response")
@@ -107,6 +136,8 @@ def generate_quiz(docs: list[Document], num_questions: int = 5, max_chunks: int 
                 raise ValueError("Question answer must be A, B, C or D")
 
         print(f"Quiz generated! {len(questions)} questions")
+        if on_progress:
+            on_progress("Validating generated quiz questions", 90)
         return questions
 
     except (json.JSONDecodeError, ValueError) as exc:

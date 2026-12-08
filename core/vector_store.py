@@ -390,22 +390,21 @@ def clear_vector_store() -> None:
 
 
 def delete_collection(collection_name: str, owner_user_id: int | None = None) -> None:
+    """Delete a lecture's vector collection and let failures reach the API layer."""
     if VECTOR_STORE_BACKEND == "postgres":
         PostgresVectorStore(collection_name, owner_user_id).delete_collection()
         return
     if CHROMA_MODE == "local" and not os.path.exists(CHROMA_DIR):
         return
-    try:
-        from langchain_chroma import Chroma
-        store = Chroma(
-            collection_name=collection_name,
-            embedding_function=get_embeddings(),
-            **_chroma_client_kwargs(),
-        )
-        store.delete_collection()
-        print(f"Deleted collection: {collection_name}")
-    except Exception as exc:
-        print(f"Could not delete collection {collection_name}: {exc}")
+
+    from langchain_chroma import Chroma
+    store = Chroma(
+        collection_name=collection_name,
+        embedding_function=None,
+        **_chroma_client_kwargs(),
+    )
+    store.delete_collection()
+    print(f"Deleted collection: {collection_name}")
 
 
 def build_vector_store(
@@ -586,18 +585,26 @@ def new_collection_name() -> str:
     return f"lecture_{uuid.uuid4().hex[:10]}"
 
 
-def delete_lecture(lecture_id: str) -> None:
+def delete_lecture(lecture_id: str) -> bool:
+    """Delete one lecture and its index; return False when its registry row is absent."""
     lecture = get_lecture(lecture_id)
-    if lecture:
-        delete_collection(
-            lecture["collection_name"],
-            owner_user_id=lecture.get("owner_user_id"),
-        )
+    if not lecture:
+        return False
+
+    collection_name = lecture.get("collection_name") or lecture_id
+    delete_collection(
+        collection_name,
+        owner_user_id=lecture.get("owner_user_id"),
+    )
+
     if VECTOR_STORE_BACKEND == "postgres":
         with postgres_connection() as conn:
-            conn.execute("DELETE FROM study_lectures WHERE id = %s", (lecture_id,))
-        return
-    _save_registry([item for item in _load_registry() if item.get("id") != lecture_id])
+            cursor = conn.execute("DELETE FROM study_lectures WHERE id = %s", (lecture_id,))
+        return cursor.rowcount > 0
+
+    remaining = [item for item in _load_registry() if item.get("id") != lecture_id]
+    _save_registry(remaining)
+    return True
 
 
 def get_dense_retriever(vector_store, k: int = 10):

@@ -62,6 +62,36 @@ class TestQuizPrompt(unittest.TestCase):
         self.assertEqual(questions[0]["answer"], "A")
         self.assertIn('"questions": [', fake_llm.prompt)
 
+    def test_quiz_samples_across_full_lecture_instead_of_only_opening_chunks(self):
+        response = {
+            "questions": [{
+                "question": "Which marker appears in the selected lecture context?",
+                "options": {"A": "Beginning", "B": "Middle", "C": "End", "D": "None"},
+                "answer": "A",
+                "explanation": "The context is sampled across the lecture.",
+            }]
+        }
+        captured = {}
+
+        def fake_invoke(_llm, prompt, **kwargs):
+            captured["prompt"] = prompt
+            return json.dumps(response)
+
+        docs = [Document(
+            page_content=f"QUIZ_CHUNK_{index:02d}: lecture content for topic {index}",
+            metadata={"source_type": "lecture_transcript"},
+        ) for index in range(60)]
+
+        with patch("features.quiz_generator.get_llm", return_value=object()), \
+             patch("features.quiz_generator.invoke_with_retry", side_effect=fake_invoke):
+            questions = generate_quiz(docs, num_questions=1)
+
+        self.assertEqual(len(questions), 1)
+        prompt = captured["prompt"]
+        self.assertIn("QUIZ_CHUNK_00", prompt)
+        self.assertIn("QUIZ_CHUNK_59", prompt)
+        self.assertNotIn("QUIZ_CHUNK_01:", prompt)
+
 
 if __name__ == "__main__":
     unittest.main()

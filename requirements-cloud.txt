@@ -32,3 +32,6 @@ python-docx
 python-pptx
 psycopg[binary]==3.3.8
 pgvector==0.3.6
+
+# Optional Gemini Flash provider for Summary, Detailed Notes and the shared evidence map
+google-genai>=3.7.0,<4.0.0

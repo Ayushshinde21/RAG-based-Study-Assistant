@@ -42,3 +42,6 @@ python-pptx
 
 psycopg[binary]==3.3.8
 pgvector==0.3.6
+
+# Optional Gemini Flash provider for Summary and Detailed Notes
+google-genai>=3.7.0,<4.0.0

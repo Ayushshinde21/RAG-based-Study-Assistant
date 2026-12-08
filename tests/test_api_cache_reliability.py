@@ -72,10 +72,104 @@ class TestApiCacheReliability(unittest.TestCase):
                 result = api.friendly_error(RuntimeError(message))
                 self.assertIn("unexpected processing error", result.lower())
 
-    def test_structured_status_code_is_used(self):
+    def test_parallel_requests_share_one_generation_result(self):
+        import os
+        import tempfile
+        import threading
+        import time
+        from types import SimpleNamespace
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            with mock.patch.dict(os.environ, {
+                "DATABASE_BACKEND": "sqlite",
+                "STUDY_CONTENT_DB_PATH": os.path.join(temp_dir, "generated.sqlite3"),
+                "GROQ_MODEL": "openai/gpt-oss-120b",
+            }):
+                lecture_id = "single-flight-cache-test"
+                api.SUMMARIES.pop(lecture_id, None)
+                docs = [SimpleNamespace(page_content="source", metadata={"chunk": 1})]
+                generator_calls = []
+                results = []
+                start = threading.Barrier(2)
+
+                def generator(_docs):
+                    generator_calls.append("called")
+                    time.sleep(0.05)
+                    return "# one result"
+
+                def worker():
+                    start.wait()
+                    results.append(api.get_or_generate_content(
+                        lecture_id, "summary", docs, generator
+                    ))
+
+                threads = [threading.Thread(target=worker) for _ in range(2)]
+                for thread in threads:
+                    thread.start()
+                for thread in threads:
+                    thread.join(timeout=2)
+
+                self.assertEqual(results, ["# one result", "# one result"])
+                self.assertEqual(len(generator_calls), 1)
+
+    def test_quiz_cache_does_not_overwrite_summary_memory_cache(self):
+        import os
+        import tempfile
+        from types import SimpleNamespace
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            with mock.patch.dict(os.environ, {
+                "DATABASE_BACKEND": "sqlite",
+                "STUDY_CONTENT_DB_PATH": os.path.join(temp_dir, "generated.sqlite3"),
+                "GROQ_MODEL": "openai/gpt-oss-120b",
+            }):
+                lecture_id = "quiz-cache-test"
+                docs = [SimpleNamespace(page_content="source", metadata={"chunk": 1})]
+                summary = api.get_or_generate_content(
+                    lecture_id, "summary", docs, lambda _docs: "# Summary"
+                )
+                quiz = api.get_or_generate_content(
+                    lecture_id, "quiz_5", docs, lambda _docs: "[{}]"
+                )
+                self.assertEqual(summary, "# Summary")
+                self.assertEqual(quiz, "[{}]")
+                self.assertEqual(api._get_cached_generated(
+                    api.SUMMARIES, lecture_id,
+                    api.SUMMARIES[lecture_id][0],
+                ), "# Summary")
+
+    def test_structured_unauthorized_status_explains_groq_key_fix(self):
         class HttpFailure(Exception):
             status_code = 401
-        self.assertIn("rejected the request", api.friendly_error(HttpFailure("request failed")))
+        message = api.friendly_error(HttpFailure("request failed"))
+        self.assertIn("GROQ_API_KEY", message)
+        self.assertIn("active Groq API key", message)
+
+    def test_missing_groq_key_has_a_distinct_message(self):
+        message = api.friendly_error(ValueError("GROQ_API_KEY is missing"))
+        self.assertIn("not configured", message)
+
+    def test_bad_model_configuration_has_a_distinct_message(self):
+        class HttpFailure(Exception):
+            status_code = 400
+        message = api.friendly_error(HttpFailure("bad request"))
+        self.assertIn("GROQ_MODEL", message)
+
+    def test_token_budget_error_explains_that_safe_splitting_was_attempted(self):
+        class TokenBudgetError(RuntimeError):
+            pass
+
+        message = api.friendly_error(TokenBudgetError("request exceeded token budget"))
+        self.assertIn("safe context splitting", message)
+        self.assertIn("lecture source is unchanged", message)
+
+    def test_daily_token_budget_is_not_reported_as_an_oversized_prompt(self):
+        class TokenBudgetError(RuntimeError):
+            pass
+
+        message = api.friendly_error(TokenBudgetError("daily Groq token safety budget reached"))
+        self.assertIn("daily Groq token safety budget", message)
+        self.assertIn("daily token window", message)
 
     def test_generic_forbidden_status_is_not_misreported_as_video_download(self):
         class HttpFailure(Exception):

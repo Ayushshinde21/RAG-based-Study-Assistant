@@ -8,6 +8,7 @@ Run locally:   uvicorn api:app --reload --port 8000
 API docs:      http://127.0.0.1:8000/docs
 """
 import gc
+import hashlib
 from collections import OrderedDict
 import json
 import logging
@@ -19,6 +20,7 @@ import time
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime
+from pathlib import Path
 from typing import Literal
 from urllib.parse import parse_qs, urlparse
 
@@ -54,14 +56,44 @@ async def lifespan(_app):
     if os.getenv("VECTOR_STORE_BACKEND", "chroma").strip().lower() == "postgres":
         from core.vector_store import initialize_vector_store
         initialize_vector_store()
-    # On Cloud Run (WARMUP=1) load every model before the first request,
-    # so the first user doesn't wait for them. Skipped locally for fast reloads.
+    from storage.generation_jobs import initialize_generation_jobs
+    initialize_generation_jobs()
+    from storage.database import postgres_enabled
+    if postgres_enabled():
+        from storage.groq_limiter import initialize_groq_limiter
+        initialize_groq_limiter()
+    # On Cloud Run (WARMUP=1) load every model before the first request.
     if os.getenv("WARMUP") == "1":
-        import utils.transcriber  # noqa: F401  (loads Whisper)
-        import core.reranker      # noqa: F401  (loads the CrossEncoder)
+        import utils.transcriber  # noqa: F401
+        import core.reranker      # noqa: F401
         from core.vector_store import get_embeddings
         get_embeddings()
-    yield
+    stop_event = threading.Event()
+    workers: list[threading.Thread] = []
+    worker_enabled = os.getenv("GENERATION_JOB_WORKER_ENABLED", "1") == "1"
+    worker_count = max(1, min(4, GENERATION_MAX_CONCURRENT_JOBS))
+    if worker_enabled:
+        for worker_index in range(worker_count):
+            worker = threading.Thread(
+                target=_generation_worker_loop,
+                args=(stop_event,),
+                name=f"generation-job-worker-{worker_index + 1}",
+                daemon=True,
+            )
+            worker.start()
+            workers.append(worker)
+        LOGGER.info(
+            "Started %s local generation workers (max running jobs=%s)",
+            len(workers),
+            GENERATION_MAX_CONCURRENT_JOBS,
+        )
+    try:
+        yield
+    finally:
+        stop_event.set()
+        for worker in workers:
+            if worker.is_alive():
+                worker.join(timeout=5)
 
 
 app = FastAPI(title="Campus Study Desk API", lifespan=lifespan)
@@ -80,7 +112,18 @@ app.add_middleware(
 
 @app.middleware("http")
 async def security_headers(request: Request, call_next):
-    response = await call_next(request)
+    try:
+        response = await call_next(request)
+    except Exception:
+        LOGGER.exception("Unhandled local API error for %s %s", request.method, request.url.path)
+        raise
+    if response.status_code >= 500:
+        LOGGER.error(
+            "Local API returned HTTP %s for %s %s",
+            response.status_code,
+            request.method,
+            request.url.path,
+        )
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("X-Frame-Options", "DENY")
     response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
@@ -271,6 +314,14 @@ RUNTIME_LOCK = threading.RLock()
 MAX_ENGINES = 200
 MAX_RUNTIME_LECTURES = max(1, int(os.getenv("MAX_RUNTIME_LECTURES", "8")))
 MAX_GENERATED_CONTENT_CACHE = max(1, int(os.getenv("MAX_GENERATED_CONTENT_CACHE", "64")))
+GENERATION_LOCKS: dict[tuple[str, str], threading.Lock] = {}
+GENERATION_LOCKS_LOCK = threading.Lock()
+GENERATION_CACHE_VERSION = "2026-12-07-rag-hybrid-importance-top50-top100-v2"
+SUMMARY_NOTES_CACHE_VERSION = "2026-12-07-gemini-shared-map-progressive-top50-v5"
+LECTURE_MAP_CACHE_VERSION = "2026-12-07-shared-evidence-map-top50-v2"
+GENERATION_JOB_POLL_SECONDS = max(0.25, float(os.getenv("GENERATION_JOB_POLL_SECONDS", "1.5")))
+GENERATION_JOB_LEASE_SECONDS = max(120, int(os.getenv("GENERATION_JOB_LEASE_SECONDS", "300")))
+GENERATION_MAX_CONCURRENT_JOBS = max(1, min(4, int(os.getenv("GENERATION_MAX_CONCURRENT_JOBS", "2"))))
 
 
 # ── Helpers ──────────────────────────────────────────────────────────────────
@@ -291,6 +342,8 @@ def _exception_status_code(exc: Exception) -> int | None:
         status = getattr(candidate, "status_code", None)
         if status is None:
             status = getattr(candidate, "status", None)
+        if status is None:
+            status = getattr(candidate, "code", None)
         try:
             if status is not None:
                 return int(status)
@@ -300,19 +353,56 @@ def _exception_status_code(exc: Exception) -> int | None:
 
 
 def friendly_error(exc: Exception) -> str:
-    """Return a safe user-facing message without exposing paths, prompts, or provider details."""
+    """Return an actionable, safe message without exposing credentials or prompts."""
     msg = redact(exc)
     low = msg.lower()
     status_code = _exception_status_code(exc)
 
-    if "forbidden" in low or (status_code == 403 and any(term in low for term in ("download", "youtube", "video"))):
+    if "forbidden" in low and any(term in low for term in ("download", "youtube", "video")):
         return "The download was refused (HTTP 403). Try another video, or upload the recording as a file."
+    if status_code == 403 and any(term in low for term in ("download", "youtube", "video")):
+        return "The download was refused (HTTP 403). Try another video, or upload the recording as a file."
+    is_gemini_error = "gemini" in low or "google" in exc.__class__.__module__.lower()
+    if is_gemini_error and ("api key" in low or "api_key" in low or status_code == 401):
+        return "Gemini authentication failed. Check GEMINI_API_KEY in the server .env or Secret Manager, then restart/redeploy."
+    if "groq_api_key is missing" in low or "groq_api_key not found" in low:
+        return "Groq is not configured on the server. Set GROQ_API_KEY in the server environment or Secret Manager, then restart/redeploy."
+    if status_code == 401 or "unauthorized" in low or "invalid api key" in low:
+        if is_gemini_error:
+            return "Gemini authentication failed (HTTP 401). Replace GEMINI_API_KEY with an active key, then restart/redeploy."
+        return "Groq authentication failed (HTTP 401). Replace GROQ_API_KEY with an active Groq API key in the server environment or Secret Manager, then restart/redeploy."
     if status_code == 403:
-        return "The service refused access to this resource. Check permissions and try again."
-    if status_code == 401 or "api key" in low or "api_key" in low or "unauthorized" in low:
-        return "The AI service rejected the request. Check the API keys on the server."
+        provider = "Gemini" if is_gemini_error else "Groq"
+        return f"{provider} refused access to this request (HTTP 403). Check the key's project permissions and model access."
+    if status_code == 400:
+        if is_gemini_error:
+            return "Gemini rejected the request configuration (HTTP 400). Check the selected GEMINI_*_MODEL setting and generation token limits in .env."
+        return "Groq rejected the request configuration (HTTP 400). Check GROQ_MODEL or the feature-specific GROQ_*_MODEL setting and its reasoning-effort configuration in .env."
+    if status_code == 404:
+        if is_gemini_error:
+            return "The selected Gemini model was not found (HTTP 404). Check GEMINI_MODEL and the feature-specific GEMINI_*_MODEL setting in .env."
+        return "The selected Groq model was not found (HTTP 404). Check GROQ_MODEL and the feature-specific GROQ_SUMMARY_MODEL, GROQ_DETAILED_NOTES_MODEL, GROQ_QUIZ_MODEL, and GROQ_CHAT_MODEL settings in .env."
+    if status_code == 413:
+        return "The lecture context is too large for the AI request. Reduce the source size or split the lecture into smaller parts."
+    provider = "Gemini" if is_gemini_error else "Groq"
+    if "requestbudgeterror" in exc.__class__.__name__.lower():
+        return f"The app's daily {provider} request safety budget has been reached. Your lecture data is safe; retry after the daily request window resets."
+    if "daily" in low and "token" in low:
+        return f"The app's daily {provider} token safety budget has been reached. Your lecture data is safe; retry after the daily token window resets."
+    if "tokenbudgeterror" in exc.__class__.__name__.lower() or "configured per-minute request budget" in low:
+        return f"A single AI request could not fit the configured {provider} token budget, even after safe context splitting. Your lecture source is unchanged; reduce the requested output size or split an unusually large source file."
+    if exc.__class__.__name__ == "GenerationQueueBusy":
+        return "The AI generation queue is busy. Your lecture data is unchanged; please retry shortly."
     if status_code == 429 or "rate limit" in low or "quota" in low:
-        return "The AI service rate limit was reached. Please wait a moment and try again."
+        provider = "Gemini" if is_gemini_error else "Groq"
+        return f"{provider}'s rate limit or quota was reached. The app will pace requests automatically; please retry after the provider reset."
+    if status_code in {500, 502, 503, 504}:
+        provider = "Gemini" if is_gemini_error else "Groq"
+        return f"{provider} is temporarily unavailable. Please retry in a few minutes."
+    if "api key" in low or "api_key" in low:
+        if is_gemini_error:
+            return "Gemini authentication failed. Check that GEMINI_API_KEY is active and configured on the server."
+        return "Groq authentication failed. Check that GROQ_API_KEY is active and configured on the server."
     if "ffmpeg" in low:
         return "Audio processing could not start. Verify that FFmpeg is installed and available on the server."
     if "no audio could be extracted" in low:
@@ -408,9 +498,28 @@ def _set_cached_generated(cache, lecture_id: str, source_hash: str, content: str
             cache.popitem(last=False)
 
 
+def _generation_task_for_content_kind(content_kind: str) -> str:
+    kind = str(content_kind or "").strip().lower()
+    if kind == "summary":
+        return "summary"
+    if kind == "detailed_notes":
+        return "detailed_notes"
+    if kind == "lecture_map":
+        return "lecture_map"
+    if kind.startswith("quiz"):
+        return "quiz"
+    return "chat"
+
+
+def _generation_model_config(content_kind: str) -> dict[str, str]:
+    from core.llm import get_task_config
+
+    return get_task_config(_generation_task_for_content_kind(content_kind))
+
+
 def get_or_generate_content(lecture_id: str, content_kind: str, docs: list, generator,
                             refresh: bool = False, before_generate=None) -> str:
-    """Read memory/DB cache by source fingerprint, or generate and persist content."""
+    """Use a model-aware persistent cache and prevent duplicate concurrent generation."""
     from storage.generated_content import (
         documents_fingerprint,
         get_generated_content,
@@ -418,25 +527,386 @@ def get_or_generate_content(lecture_id: str, content_kind: str, docs: list, gene
     )
 
     source_hash = documents_fingerprint(docs)
-    cache = SUMMARIES if content_kind == "summary" else DETAILED_NOTES
-    if not refresh:
-        cached = _get_cached_generated(cache, lecture_id, source_hash)
-        if cached is not None:
-            return cached
-        persisted = get_generated_content(lecture_id, content_kind, source_hash)
-        if persisted is not None:
-            _set_cached_generated(cache, lecture_id, source_hash, persisted)
-            return persisted
+    model_config = _generation_model_config(content_kind)
+    fingerprint_source = "|".join((
+        source_hash,
+        str(content_kind),
+        model_config["task"],
+        model_config.get("provider", "groq"),
+        model_config["model"],
+        model_config["reasoning_effort"],
+        SUMMARY_NOTES_CACHE_VERSION if content_kind in {"summary", "detailed_notes"} else (
+            LECTURE_MAP_CACHE_VERSION if content_kind == "lecture_map" else GENERATION_CACHE_VERSION
+        ),
+    ))
+    cache_hash = hashlib.sha256(fingerprint_source.encode("utf-8")).hexdigest()
+    cache = SUMMARIES if content_kind == "summary" else DETAILED_NOTES if content_kind == "detailed_notes" else None
 
-    if before_generate is not None:
-        before_generate()
-    content = generator(docs)
-    if not content or not str(content).strip():
-        raise RuntimeError(f"Generated {content_kind.replace('_', ' ')} content was empty.")
-    content = str(content)
-    save_generated_content(lecture_id, content_kind, source_hash, content)
-    _set_cached_generated(cache, lecture_id, source_hash, content)
-    return content
+    lock_key = (str(lecture_id), str(content_kind))
+    with GENERATION_LOCKS_LOCK:
+        generation_lock = GENERATION_LOCKS.setdefault(lock_key, threading.Lock())
+
+    # Recheck both caches after taking the per-lecture lock. A parallel request
+    # may have completed the same generation while this request was waiting.
+    with generation_lock:
+        if not refresh:
+            cached = _get_cached_generated(cache, lecture_id, cache_hash) if cache is not None else None
+            if cached is not None:
+                return cached
+            persisted = get_generated_content(lecture_id, content_kind, cache_hash)
+            if persisted is not None:
+                if cache is not None:
+                    _set_cached_generated(cache, lecture_id, cache_hash, persisted)
+                return persisted
+
+        if before_generate is not None:
+            before_generate()
+        content = generator(docs)
+        if not content or not str(content).strip():
+            raise RuntimeError(f"Generated {content_kind.replace('_', ' ')} content was empty.")
+        content = str(content)
+        save_generated_content(lecture_id, content_kind, cache_hash, content)
+        if cache is not None:
+            _set_cached_generated(cache, lecture_id, cache_hash, content)
+        return content
+
+
+def _get_shared_lecture_map(lecture_id: str, docs: list, runtime: dict, owner_user_id: int | None = None, *, on_progress=None):
+    """Return the reusable Gemini evidence map, or None for safe legacy fallback."""
+    from core.llm import get_task_provider, is_gemini_ready
+
+    if get_task_provider("lecture_map") != "gemini" or not is_gemini_ready():
+        return None
+    from features.lecture_map import build_lecture_map, lecture_map_is_eligible
+    if not lecture_map_is_eligible(
+        docs,
+        dense_retriever=runtime.get("dense"),
+        bm25_retriever=runtime.get("bm25"),
+    ):
+        LOGGER.warning("Shared lecture map skipped for %s: selected material exceeds the configured input cap", lecture_id)
+        return None
+
+    try:
+        return get_or_generate_content(
+            lecture_id,
+            "lecture_map",
+            docs,
+            lambda source_docs: build_lecture_map(
+                source_docs,
+                dense_retriever=runtime.get("dense"),
+                bm25_retriever=runtime.get("bm25"),
+                on_progress=on_progress,
+            ),
+            before_generate=(lambda: enforce_model_request_limit(owner_user_id)) if owner_user_id is not None else None,
+        )
+    except Exception as exc:
+        message = str(exc).lower()
+        if exc.__class__.__name__ == "TokenBudgetError" or (
+            isinstance(exc, ValueError)
+            and "gemini_map_max_input_chars" in message
+        ):
+            LOGGER.warning(
+                "Shared evidence map not used for %s because it exceeds the single-request budget; "
+                "using provider-aware batched generation instead",
+                lecture_id,
+            )
+            return None
+        raise
+
+
+def _generation_job_partial(job_id: str):
+    """Throttle checkpoint writes while streaming partial Markdown to the job-status API."""
+    from storage.generation_jobs import save_generation_checkpoint
+
+    lock = threading.Lock()
+    pieces: list[str] = []
+    saved_chars = 0
+    last_saved = time.monotonic()
+
+    def flush(force: bool = False) -> None:
+        nonlocal saved_chars, last_saved
+        with lock:
+            current = "".join(pieces)
+            now = time.monotonic()
+            if force or len(current) - saved_chars >= 350 or now - last_saved >= 0.65:
+                save_generation_checkpoint(job_id, "partial-output", current)
+                saved_chars = len(current)
+                last_saved = now
+
+    def publish(token: str) -> None:
+        with lock:
+            pieces.append(str(token))
+        flush()
+
+    def reset() -> None:
+        nonlocal saved_chars, last_saved
+        with lock:
+            pieces.clear()
+            saved_chars = 0
+            last_saved = time.monotonic()
+            save_generation_checkpoint(job_id, "partial-output", "")
+
+    publish.flush = lambda: flush(force=True)
+    publish.reset = reset
+    return publish
+
+
+def _generation_job_dedupe_key(owner_user_id: int, lecture_id: str, job_type: str, lecture: dict) -> str:
+    """Use exactly the same source/model fingerprint for UI and pre-generated jobs."""
+    source_identity = json.dumps({
+        "id": lecture.get("id"),
+        "collection_name": lecture.get("collection_name"),
+        "created_at": lecture.get("created_at"),
+        "num_chunks": lecture.get("num_chunks"),
+        "source_files": lecture.get("source_files") or [],
+    }, sort_keys=True, ensure_ascii=False, default=str)
+    source_hash = hashlib.sha256(source_identity.encode("utf-8")).hexdigest()
+    model_config = _generation_model_config(job_type)
+    dedupe_payload = "|".join((
+        str(owner_user_id), str(lecture_id), job_type, source_hash,
+        model_config["task"], model_config.get("provider", "groq"),
+        model_config["model"], model_config["reasoning_effort"],
+    ))
+    return hashlib.sha256(dedupe_payload.encode("utf-8")).hexdigest()
+
+
+def _queue_job_for_lecture(lecture_id: str, owner_user_id: int, job_type: str) -> None:
+    from core.vector_store import get_lecture
+    from storage.generation_jobs import create_generation_job
+
+    lecture = get_lecture(lecture_id)
+    if not lecture:
+        raise RuntimeError("The lecture is not available for background preparation.")
+    dedupe = _generation_job_dedupe_key(owner_user_id, lecture_id, job_type, lecture)
+    create_generation_job(
+        owner_user_id=int(owner_user_id), lecture_id=str(lecture_id),
+        job_type=job_type, request={"refresh": False}, dedupe_key=dedupe,
+    )
+
+
+def _queue_lecture_map_preparation(lecture_id: str, owner_user_id: int) -> None:
+    """Kick off shared evidence-map preparation immediately after indexing."""
+    if os.getenv("PREGENERATE_STUDY_MATERIAL", "1").strip() != "1":
+        return
+    try:
+        from core.llm import get_task_provider, is_gemini_ready
+        if get_task_provider("lecture_map") != "gemini" or not is_gemini_ready():
+            return
+        _queue_job_for_lecture(lecture_id, owner_user_id, "lecture_map")
+        LOGGER.info("Queued shared lecture-map preparation for lecture %s", lecture_id)
+    except Exception:
+        # Background preparation must never turn a successful upload into a failed upload.
+        LOGGER.exception("Could not queue shared lecture-map preparation for %s", lecture_id)
+
+
+def _queue_summary_and_notes(lecture_id: str, owner_user_id: int) -> None:
+    if os.getenv("PREGENERATE_STUDY_MATERIAL", "1").strip() != "1":
+        return
+    for job_type in ("summary", "detailed_notes"):
+        try:
+            _queue_job_for_lecture(lecture_id, owner_user_id, job_type)
+        except Exception:
+            LOGGER.exception("Could not queue background %s generation for lecture %s", job_type, lecture_id)
+
+
+def _generation_job_progress(job_id: str):
+    from storage.generation_jobs import update_generation_job
+
+    def update(stage: str, progress: int) -> None:
+        update_generation_job(job_id, stage=stage, progress=progress)
+
+    return update
+
+
+def _run_generation_job(job: dict) -> None:
+    """Execute a persisted generation task and resume completed map/reduce sections."""
+    from storage.generation_jobs import (
+        complete_generation_job,
+        delete_generation_checkpoints,
+        defer_generation_job,
+        fail_generation_job,
+        get_generation_checkpoint,
+        save_generation_checkpoint,
+        update_generation_job,
+    )
+
+    job_id = job["job_id"]
+    lecture_id = str(job["lecture_id"])
+    owner_user_id = int(job["owner_user_id"])
+    job_type = str(job["job_type"])
+    request = job.get("request") or {}
+    model_config = _generation_model_config(job_type)
+    LOGGER.info(
+        "Generation job %s routed to provider=%s task=%s model=%s reasoning=%s",
+        job_id,
+        model_config.get("provider", "groq"),
+        model_config["task"],
+        model_config["model"],
+        model_config["reasoning_effort"],
+    )
+    progress = _generation_job_progress(job_id)
+    checkpoint_get = lambda key: get_generation_checkpoint(job_id, key)
+    checkpoint_set = lambda key, value: save_generation_checkpoint(job_id, key, value)
+    partial_output = _generation_job_partial(job_id)
+    partial_output.reset()
+
+    try:
+        from core.vector_store import get_lecture
+        lecture = get_lecture(lecture_id)
+        if not lecture:
+            raise RuntimeError("This lecture is no longer available. It may have been deleted.")
+
+        update_generation_job(job_id, stage="Loading lecture content", progress=5)
+        runtime = get_runtime(lecture_id)
+        docs = runtime["docs"]
+        if not docs:
+            raise RuntimeError("No indexed lecture content is available for generation.")
+
+        if job_type == "lecture_map":
+            update_generation_job(job_id, stage="Building the shared lecture evidence map", progress=15)
+            shared_map = _get_shared_lecture_map(
+                lecture_id, docs, runtime, owner_user_id, on_progress=progress
+            )
+            result = {"prepared": bool(shared_map)}
+            if not shared_map:
+                LOGGER.info(
+                    "Shared evidence map was not used for lecture %s; Summary and Notes will use the bounded fallback pipeline",
+                    lecture_id,
+                )
+        elif job_type == "summary":
+            from features.summarizer import summarize
+            update_generation_job(job_id, stage="Preparing the lecture summary", progress=15)
+            source_map = _get_shared_lecture_map(
+                lecture_id, docs, runtime, owner_user_id, on_progress=progress
+            )
+            partial_output.reset()
+            content = get_or_generate_content(
+                lecture_id, "summary", docs,
+                lambda source_docs: summarize(
+                    source_docs,
+                    on_progress=progress,
+                    checkpoint_get=checkpoint_get,
+                    checkpoint_set=checkpoint_set,
+                    dense_retriever=runtime.get("dense"),
+                    bm25_retriever=runtime.get("bm25"),
+                    source_map=source_map,
+                    on_partial=partial_output,
+                ),
+                refresh=bool(request.get("refresh")),
+                before_generate=lambda: enforce_model_request_limit(owner_user_id),
+            )
+            partial_output.flush()
+            result = {"summary": content}
+        elif job_type == "detailed_notes":
+            from features.detailed_notes import generate_detailed_notes
+            update_generation_job(job_id, stage="Preparing detailed lecture notes", progress=15)
+            source_map = _get_shared_lecture_map(
+                lecture_id, docs, runtime, owner_user_id, on_progress=progress
+            )
+            partial_output.reset()
+            content = get_or_generate_content(
+                lecture_id, "detailed_notes", docs,
+                lambda source_docs: generate_detailed_notes(
+                    source_docs,
+                    on_progress=progress,
+                    checkpoint_get=checkpoint_get,
+                    checkpoint_set=checkpoint_set,
+                    dense_retriever=runtime.get("dense"),
+                    bm25_retriever=runtime.get("bm25"),
+                    source_map=source_map,
+                    on_partial=partial_output,
+                ),
+                refresh=bool(request.get("refresh")),
+                before_generate=lambda: enforce_model_request_limit(owner_user_id),
+            )
+            partial_output.flush()
+            result = {"detailed_notes": content}
+        elif job_type.startswith("quiz_"):
+            from features.quiz_generator import generate_quiz
+            question_count = int(request.get("num_questions", 5))
+            content_kind = f"quiz_{question_count}"
+            update_generation_job(job_id, stage="Preparing lecture-based quiz", progress=15)
+            serialized = get_or_generate_content(
+                lecture_id,
+                content_kind,
+                docs,
+                lambda source_docs: json.dumps(
+                    generate_quiz(source_docs, num_questions=question_count, on_progress=progress),
+                    ensure_ascii=False,
+                ),
+                refresh=bool(request.get("refresh")),
+                before_generate=lambda: enforce_model_request_limit(owner_user_id),
+            )
+            questions = json.loads(serialized)
+            if not questions:
+                raise RuntimeError("The AI returned no valid quiz questions. Please try generating the quiz again.")
+            result = {"questions": questions}
+        else:
+            raise RuntimeError("Unknown generation job type.")
+
+        progress("Saving generated content", 98)
+        complete_generation_job(job_id, result)
+        delete_generation_checkpoints(job_id)
+        if job_type == "lecture_map":
+            _queue_summary_and_notes(lecture_id, owner_user_id)
+    except Exception as exc:
+        status = _exception_status_code(exc)
+        name = exc.__class__.__name__.lower()
+        retryable = (
+            status in {408, 409, 425, 429, 500, 502, 503, 504}
+            or isinstance(exc, (TimeoutError, ConnectionError))
+            or any(part in name for part in ("timeout", "connection", "temporarilyunavailable"))
+            or exc.__class__.__name__ == "GenerationQueueBusy"
+        ) and exc.__class__.__name__ not in {"TokenBudgetError", "RequestBudgetError"}
+        if exc.__class__.__name__ == "GenerationQueueBusy":
+            LOGGER.info("Generation job %s deferred while waiting for provider capacity: %s", job_id, friendly_error(exc))
+            defer_generation_job(job_id, reason=friendly_error(exc), retry_delay=15)
+            return
+
+        delay = min(20 * max(1, int(job.get("attempts") or 1)), 120)
+        LOGGER.exception("Generation job %s failed", job_id)
+        fail_generation_job(job_id, error=friendly_error(exc), retryable=retryable, retry_delay=delay)
+
+
+def _generation_worker_loop(stop_event: threading.Event) -> None:
+    """Poll the durable queue; expired leases make abandoned jobs recoverable."""
+    from storage.generation_jobs import (
+        claim_next_generation_job,
+        heartbeat_generation_job,
+    )
+
+    while not stop_event.is_set():
+        try:
+            job = claim_next_generation_job(
+                lease_seconds=GENERATION_JOB_LEASE_SECONDS,
+                max_running=GENERATION_MAX_CONCURRENT_JOBS,
+            )
+            if not job:
+                stop_event.wait(GENERATION_JOB_POLL_SECONDS)
+                continue
+
+            heartbeat_stop = threading.Event()
+
+            def heartbeat() -> None:
+                interval = max(10, GENERATION_JOB_LEASE_SECONDS // 3)
+                while not heartbeat_stop.wait(interval):
+                    try:
+                        heartbeat_generation_job(
+                            job["job_id"], lease_seconds=GENERATION_JOB_LEASE_SECONDS
+                        )
+                    except Exception:
+                        LOGGER.exception("Could not renew generation job lease %s", job["job_id"])
+
+            heartbeat_thread = threading.Thread(target=heartbeat, name=f"job-heartbeat-{job['job_id'][:8]}", daemon=True)
+            heartbeat_thread.start()
+            try:
+                _run_generation_job(job)
+            finally:
+                heartbeat_stop.set()
+                heartbeat_thread.join(timeout=2)
+        except Exception:
+            LOGGER.exception("Generation queue worker encountered an error")
+            stop_event.wait(min(5.0, GENERATION_JOB_POLL_SECONDS * 2))
 
 
 def get_runtime(lecture_id: str) -> dict:
@@ -594,6 +1064,9 @@ def run_job(
             docs = chunk_from_file(transcript_path, method="semantic")
             if not docs:
                 raise RuntimeError("No text chunks could be created from the transcript.")
+            job["chunks_created"] = len(docs)
+            job["stage"] = f"Created {len(docs)} transcript chunks"
+            LOGGER.info("[job %s] transcript chunking created %s chunks", job_id, len(docs))
             for doc in docs:
                 doc.metadata["source_type"] = "lecture_transcript"
 
@@ -651,6 +1124,7 @@ def run_job(
             cache_runtime(lecture_id, {"docs": docs, "dense": dense, "bm25": bm25})
 
         finish_job(job_id, status="done", lecture_id=lecture_id, stage="Workspace ready")
+        _queue_lecture_map_preparation(lecture_id, owner_user_id)
     except Exception as e:
         if lecture_id is None and vector_store is not None:
             try:
@@ -791,6 +1265,7 @@ def run_document_job(job_id: str, uploaded_files: list[dict], owner_user_id: int
             indexed_files=indexed_filenames,
             num_chunks=len(all_docs),
         )
+        _queue_lecture_map_preparation(lecture_id, owner_user_id)
     except Exception as exc:
         if collection_name and lecture_id is None:
             try:
@@ -1264,24 +1739,70 @@ def rename(lecture_id: str, req: RenameRequest, user: dict = Depends(STUDENT_OR_
     return {"id": lecture_id, "title": title}
 
 
+def _delete_local_lecture_transcript(lecture: dict) -> None:
+    """Remove only transcript files stored inside this project's transcripts folder."""
+    raw_path = str(lecture.get("transcript_path") or "").strip()
+    if not raw_path or raw_path.startswith(("gs://", "https://", "http://")):
+        return
+
+    transcript_root = Path("transcripts").resolve()
+    candidate = Path(raw_path.replace("\\", os.sep).replace("/", os.sep)).resolve()
+    try:
+        candidate.relative_to(transcript_root)
+    except ValueError:
+        return
+
+    if candidate.is_file():
+        candidate.unlink()
+
+
 @app.delete("/api/lectures/{lecture_id}")
 def remove(lecture_id: str, user: dict = Depends(STUDENT_OR_ADMIN)):
     from core.vector_store import delete_lecture
-    require_lecture_access(lecture_id, user)
-    delete_lecture(lecture_id)
+
+    lecture = require_lecture_access(lecture_id, user)
+    try:
+        deleted = delete_lecture(lecture_id)
+    except Exception:
+        LOGGER.exception("Failed to delete lecture %s from the vector store", lecture_id)
+        raise HTTPException(
+            500,
+            "The lecture could not be deleted from the search index. Please retry.",
+        )
+    if not deleted:
+        raise HTTPException(404, "Lecture not found")
+
+    try:
+        from storage.generation_jobs import cancel_generation_jobs_for_lecture
+        cancel_generation_jobs_for_lecture(lecture_id)
+    except Exception:
+        LOGGER.exception("Lecture %s was deleted, but generation jobs could not be cancelled", lecture_id)
+
     with TITLE_LOCK:
         titles = load_titles()
         if titles.pop(lecture_id, None) is not None:
             save_titles(titles)
+
     with RUNTIME_LOCK:
         RUNTIME.pop(lecture_id, None)
         SUMMARIES.pop(lecture_id, None)
         DETAILED_NOTES.pop(lecture_id, None)
-    from storage.generated_content import delete_generated_content
-    delete_generated_content(lecture_id)
+
     with ENGINE_LOCK:
-        for key in [k for k in ENGINES if k[0] == lecture_id]:
+        for key in [key for key in ENGINES if key[0] == lecture_id]:
             ENGINES.pop(key, None)
+
+    try:
+        from storage.generated_content import delete_generated_content
+        delete_generated_content(lecture_id)
+    except Exception:
+        LOGGER.exception("Lecture %s was deleted, but its generated-content cache could not be cleared", lecture_id)
+
+    try:
+        _delete_local_lecture_transcript(lecture)
+    except OSError:
+        LOGGER.exception("Lecture %s was deleted, but its transcript file could not be removed", lecture_id)
+
     return {"deleted": lecture_id}
 
 
@@ -1402,50 +1923,175 @@ def reset_chat(
 @app.get("/api/lectures/{lecture_id}/summary")
 def summary(lecture_id: str, refresh: bool = False, user: dict = Depends(STUDENT_OR_ADMIN)):
     require_lecture_access(lecture_id, user)
-    docs = get_runtime(lecture_id)["docs"]
+    runtime = get_runtime(lecture_id)
+    docs = runtime["docs"]
     try:
         from features.summarizer import summarize
+        source_map = _get_shared_lecture_map(lecture_id, docs, runtime, int(user["id"]))
         cached_or_generated = get_or_generate_content(
-            lecture_id, "summary", docs, summarize, refresh=refresh,
+            lecture_id, "summary", docs,
+            lambda source_docs: summarize(
+                source_docs,
+                dense_retriever=runtime.get("dense"),
+                bm25_retriever=runtime.get("bm25"),
+                source_map=source_map,
+            ),
+            refresh=refresh,
             before_generate=lambda: enforce_model_request_limit(user["id"]),
         )
     except Exception as e:
-        raise HTTPException(500, friendly_error(e))
+        status = 429 if _exception_status_code(e) == 429 or e.__class__.__name__ in {"TokenBudgetError", "RequestBudgetError"} else 429 if e.__class__.__name__ == "GenerationQueueBusy" else 500
+        raise HTTPException(status, friendly_error(e))
     return {"summary": cached_or_generated}
 
 
 @app.get("/api/lectures/{lecture_id}/detailed-notes")
 def detailed_notes(lecture_id: str, refresh: bool = False, user: dict = Depends(STUDENT_OR_ADMIN)):
     require_lecture_access(lecture_id, user)
-    docs = get_runtime(lecture_id)["docs"]
+    runtime = get_runtime(lecture_id)
+    docs = runtime["docs"]
     try:
         from features.detailed_notes import generate_detailed_notes
+        source_map = _get_shared_lecture_map(lecture_id, docs, runtime, int(user["id"]))
         cached_or_generated = get_or_generate_content(
-            lecture_id, "detailed_notes", docs, generate_detailed_notes, refresh=refresh,
+            lecture_id, "detailed_notes", docs,
+            lambda source_docs: generate_detailed_notes(
+                source_docs,
+                dense_retriever=runtime.get("dense"),
+                bm25_retriever=runtime.get("bm25"),
+                source_map=source_map,
+            ),
+            refresh=refresh,
             before_generate=lambda: enforce_model_request_limit(user["id"]),
         )
     except Exception as e:
-        raise HTTPException(500, friendly_error(e))
+        status = 429 if _exception_status_code(e) == 429 or e.__class__.__name__ in {"TokenBudgetError", "RequestBudgetError"} else 429 if e.__class__.__name__ == "GenerationQueueBusy" else 500
+        raise HTTPException(status, friendly_error(e))
     return {"detailed_notes": cached_or_generated}
 
 
 class QuizRequest(BaseModel):
     num_questions: int = Field(default=5, ge=1, le=10)
+    refresh: bool = False
 
 
 @app.post("/api/lectures/{lecture_id}/quiz")
 def quiz(lecture_id: str, req: QuizRequest, user: dict = Depends(STUDENT_OR_ADMIN)):
     require_lecture_access(lecture_id, user)
-    enforce_model_request_limit(user["id"])
     from features.quiz_generator import generate_quiz
     docs = get_runtime(lecture_id)["docs"]
+    content_kind = f"quiz_{req.num_questions}"
     try:
-        questions = generate_quiz(docs, num_questions=req.num_questions)
+        serialized = get_or_generate_content(
+            lecture_id,
+            content_kind,
+            docs,
+            lambda source_docs: json.dumps(
+                generate_quiz(source_docs, num_questions=req.num_questions),
+                ensure_ascii=False,
+            ),
+            refresh=req.refresh,
+            before_generate=lambda: enforce_model_request_limit(user["id"]),
+        )
+        questions = json.loads(serialized)
     except Exception as e:
-        raise HTTPException(500, friendly_error(e))
+        status = 429 if _exception_status_code(e) == 429 or e.__class__.__name__ in {"TokenBudgetError", "RequestBudgetError"} else 429 if e.__class__.__name__ == "GenerationQueueBusy" else 500
+        raise HTTPException(status, friendly_error(e))
     if not questions:
         raise HTTPException(502, "The quiz couldn't be generated this time. Please try again.")
     return {"questions": questions}
+
+
+class GenerationStartRequest(BaseModel):
+    refresh: bool = False
+
+
+class QuizGenerationStartRequest(GenerationStartRequest):
+    num_questions: int = Field(default=5, ge=1, le=10)
+
+
+def _enqueue_generation_job(lecture_id: str, job_type: str, request_data: dict, user: dict) -> dict:
+    from storage.generation_jobs import (
+        GenerationJobLimitReached,
+        GenerationJobQueueFull,
+        create_generation_job,
+    )
+    lecture = require_lecture_access(lecture_id, user)
+    # Use lightweight lecture-registry metadata here so job creation returns
+    # immediately; expensive vector-store loading happens in the worker.
+    dedupe_key = _generation_job_dedupe_key(user["id"], lecture_id, job_type, lecture)
+    try:
+        job, existing = create_generation_job(
+            owner_user_id=int(user["id"]),
+            lecture_id=lecture_id,
+            job_type=job_type,
+            request=request_data,
+            dedupe_key=dedupe_key,
+        )
+    except GenerationJobQueueFull as exc:
+        raise HTTPException(429, str(exc))
+    except GenerationJobLimitReached as exc:
+        raise HTTPException(429, str(exc))
+    return {
+        "job_id": job["job_id"],
+        "status": job["status"],
+        "stage": job["stage"],
+        "progress": job["progress"],
+        "existing": existing,
+    }
+
+
+@app.post("/api/lectures/{lecture_id}/summary/jobs", status_code=202)
+def start_summary_job(lecture_id: str, req: GenerationStartRequest, user: dict = Depends(STUDENT_OR_ADMIN)):
+    return _enqueue_generation_job(lecture_id, "summary", req.model_dump(), user)
+
+
+@app.post("/api/lectures/{lecture_id}/detailed-notes/jobs", status_code=202)
+def start_detailed_notes_job(lecture_id: str, req: GenerationStartRequest, user: dict = Depends(STUDENT_OR_ADMIN)):
+    return _enqueue_generation_job(lecture_id, "detailed_notes", req.model_dump(), user)
+
+
+@app.post("/api/lectures/{lecture_id}/quiz/jobs", status_code=202)
+def start_quiz_job(lecture_id: str, req: QuizGenerationStartRequest, user: dict = Depends(STUDENT_OR_ADMIN)):
+    return _enqueue_generation_job(
+        lecture_id,
+        f"quiz_{req.num_questions}",
+        req.model_dump(),
+        user,
+    )
+
+
+@app.get("/api/generation-jobs/{job_id}")
+def generation_job_status(
+    job_id: str,
+    user: dict = Depends(STUDENT_OR_ADMIN),
+    partial_after: int = 0,
+):
+    from storage.generation_jobs import get_generation_checkpoint, get_generation_job
+    if partial_after < 0:
+        raise HTTPException(422, "partial_after must be zero or greater")
+
+    job = get_generation_job(job_id)
+    if not job or (user["role"] != "admin" and int(job["owner_user_id"]) != int(user["id"])):
+        raise HTTPException(404, "Generation job not found")
+
+    partial_full = ""
+    if job.get("job_type") in {"summary", "detailed_notes"} and job.get("status") in {"queued", "running"}:
+        partial_full = get_generation_checkpoint(job_id, "partial-output") or ""
+    partial_reset = partial_after > len(partial_full)
+    partial_delta = partial_full if partial_reset else partial_full[partial_after:]
+    return {
+        "job_id": job["job_id"],
+        "status": job["status"],
+        "stage": job["stage"],
+        "progress": int(job.get("progress") or 0),
+        "result": job.get("result"),
+        "error": job.get("error"),
+        "attempts": int(job.get("attempts") or 0),
+        "partial_delta": partial_delta,
+        "partial_length": len(partial_full),
+        "partial_reset": partial_reset,
+    }
 
 
 class EvalItem(BaseModel):

@@ -2,7 +2,7 @@ import unittest
 
 from langchain_core.documents import Document
 
-from core.rag_engine import build_prompt
+from core.rag_engine import build_prompt, build_token_bounded_prompt
 
 
 class TestStructuredChatPrompt(unittest.TestCase):
@@ -58,6 +58,15 @@ class TestStructuredChatPrompt(unittest.TestCase):
     def test_empty_retrieval_is_explicit(self):
         prompt = build_prompt("What is quantum computing?", [], "")
         self.assertIn("No lecture excerpts were retrieved.", prompt)
+
+    def test_interactive_prompt_is_capped_before_generation(self):
+        docs = [Document(page_content=(f"CHUNK {index} " + "lecture context " * 2_000), metadata={"chunk": index})
+                for index in range(5)]
+        prompt = build_token_bounded_prompt(
+            "Explain this lecture topic", docs, "Student: prior message\n" * 300
+        )
+        self.assertLessEqual(len(prompt), 12_000)
+        self.assertIn("GROUNDING AND ACCURACY", prompt)
 
 
 if __name__ == "__main__":
