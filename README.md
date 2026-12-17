@@ -24,7 +24,7 @@ Set `WHISPER_CHUNK_SECONDS` to a value from 60 to 900 to change the audio window
 
 ## Application interfaces
 
-- `frontend/` contains the browser interface with the dashboard, lecture library, study workspace, privacy policy, and terms and conditions pages.
+- `frontend/` contains the browser interface with the dashboard, lecture library, study workspace, faculty classroom management, student classroom enrollment, shared classroom learning materials, classroom announcements, student learning activity tracking, server-graded quiz attempts, faculty performance analytics, individual student progress views, CSV progress reports, AI weak-topic analysis, faculty-only question-paper drafts, classroom doubt Q&A, faculty intervention follow-up, privacy policy, and terms and conditions pages.
 - `api.py` provides the FastAPI endpoints and can serve the browser interface from the same process.
 
 ## Run the FastAPI interface locally
@@ -39,7 +39,7 @@ Read `AUTH_AND_DATA_ACCESS.md`, `PHASE5_PART7_CLOUD_RUN.md`, and `LAUNCH_CHECKLI
 
 ## Account security and role-based data access
 
-See [`AUTH_AND_DATA_ACCESS.md`](AUTH_AND_DATA_ACCESS.md) for account setup, role permissions, local run instructions, and production limitations. Student and faculty lecture ownership and legacy farmer farm-record ownership are checked by the API. Public registration offers Student and Faculty account types; administrator accounts are operator-created. Configure `ADMIN_EMAIL` and `ADMIN_PASSWORD` in an untracked `.env` before starting the server to bootstrap the administrator.
+See [`AUTH_AND_DATA_ACCESS.md`](AUTH_AND_DATA_ACCESS.md) for account setup, role permissions, local run instructions, and production limitations. Student and faculty lecture ownership and legacy farmer farm-record ownership are checked by the API. Faculty classroom ownership and student membership are also checked server-side. Students can join classrooms using faculty-generated invitation codes during signup or later. Faculty can share their own processed lectures with enrolled classroom members and publish classroom announcements. Shared lecture access is checked on every request and is revoked when a resource is unshared or the student's classroom membership ends. For shared classroom lectures, the application records lecture opens, Summary and Detailed Notes access, quiz generation, and submitted quiz scores. Faculty can see only the activity feed and analytics for classrooms they own; private uploads and Chat conversation text are excluded. Quiz answer keys remain server-side until an attempt is submitted and graded. Phase 5 adds AI-assisted topic classification based on quiz-question content while retaining server-graded correctness, faculty-only question-paper drafts grounded in a shared faculty lecture, classroom Q&A visible to enrolled classmates, and transparent faculty intervention suggestions based on recorded learning evidence. See [`PHASE2_CLASSROOM_CONTENT.md`](PHASE2_CLASSROOM_CONTENT.md), [`PHASE3_ACTIVITY_AND_QUIZ_TRACKING.md`](PHASE3_ACTIVITY_AND_QUIZ_TRACKING.md), [`PHASE4_FACULTY_ANALYTICS.md`](PHASE4_FACULTY_ANALYTICS.md), and [`PHASE5_ACADEMIC_INTELLIGENCE.md`](PHASE5_ACADEMIC_INTELLIGENCE.md) for classroom resource access, activity tracking, quiz scoring, faculty analytics, progress reports, and Phase 5 academic-intelligence access models. Public registration offers Student and Faculty account types; administrator accounts are operator-created. Configure `ADMIN_EMAIL` and `ADMIN_PASSWORD` in an untracked `.env` before starting the server to bootstrap the administrator.
 ## AI provider setup
 
 Set `GROQ_API_KEY` in the server `.env` for Chat and Quiz. When `GEMINI_API_KEY` is also configured and `AI_PROVIDER=auto`, Summary, Detailed Notes and the shared lecture evidence map use Gemini Flash. If the Gemini key or `google-genai` SDK is unavailable, those three features fall back to Groq. Quiz remains on Groq and its 15-chunk retrieval/generation behavior is unchanged. Never commit or package the real `.env` file.
@@ -64,3 +64,8 @@ Run `python scripts/check_groq.py` to check Groq key/model availability. Gemini 
 - The local scheduler is process-local. Run one Uvicorn process locally (the default command does this); worker threads within that process share the same quota controller. For multiple independent app processes sharing one Groq key, use a shared distributed token limiter because independent in-memory budgets cannot coordinate account quota.
 - Groq GPT-OSS calls use `include_reasoning=false` and low reasoning by default. Gemini Flash uses `GEMINI_THINKING_LEVEL=low` by default. Quiz and Chat stay on the configured Groq models; Summary and Detailed Notes use Gemini when available.
 - `[PERF]` log entries report selection, batching, model-generation and total Summary / Detailed Notes durations. Use these timings after deployment to compare against the desired ~1–1.5 minute Summary and ~3 minute Detailed Notes targets; those targets depend on provider latency, quota and lecture content.
+
+
+## Persistent Study History
+
+See [STUDY_HISTORY.md](STUDY_HISTORY.md) for saved summaries, detailed notes, Chat conversations, quiz sessions, data ownership, and migration behavior.

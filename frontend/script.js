@@ -83,6 +83,7 @@ const ICONS = {
   'play-circle': '<circle cx="12" cy="12" r="9"/><path d="m10 8 6 4-6 4z"/>',
   sprout: '<path d="M12 21v-9"/><path d="M12 12C5 12 3 8 3 4c6 0 9 3 9 8Z"/><path d="M12 16c0-6 3-10 9-10 0 5-2 10-9 10Z"/>',
   'user-round': '<circle cx="12" cy="8" r="4"/><path d="M5 21a7 7 0 0 1 14 0"/>',
+  users: '<path d="M16 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="10" cy="7" r="4"/><path d="M20 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/>',
   mail: '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="m3 7 9 6 9-6"/>',
   settings: '<path d="M12 8.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7Z"/><path d="m19.4 15 .1.1 1.2.9-1.4 2.4-1.4-.6a7.9 7.9 0 0 1-1.7 1l-.2 1.5h-2.8l-.2-1.5a7.9 7.9 0 0 1-1.7-1l-1.4.6-1.4-2.4 1.2-.9a7.2 7.2 0 0 1 0-2l-1.2-.9 1.4-2.4 1.4.6a7.9 7.9 0 0 1 1.7-1L13 7h2.8l.2 1.5a7.9 7.9 0 0 1 1.7 1l1.4-.6 1.4 2.4-1.2.9a7.2 7.2 0 0 1 .1 2.8Z"/>',
   'shield-check': '<path d="M12 22s8-4 8-11V5l-8-3-8 3v6c0 7 8 11 8 11Z"/><path d="m9 12 2 2 4-4"/>',
@@ -353,6 +354,17 @@ async function copyText(text, successMessage = "Copied to clipboard") {
 }
 const fmt = (d) => (d ? new Date(d).toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" }) : "");
 const sid = store.get("sid") || (() => { const v = Math.random().toString(36).slice(2, 14); store.set("sid", v); return v; })();
+const chatSessionKey = (lectureId) => `chat-session:${currentUser?.id || "guest"}:${lectureId}`;
+const createChatSessionId = () => {
+  try { if (window.crypto?.randomUUID) return window.crypto.randomUUID(); } catch {}
+  return `${Date.now()}-${Math.random().toString(36).slice(2)}-${Math.random().toString(36).slice(2)}`;
+};
+const getChatSessionId = (lectureId) => {
+  const key = chatSessionKey(lectureId);
+  let value = store.get(key);
+  if (!value) { value = sid; store.set(key, value); }
+  return value;
+};
 let current = store.get("lecture") || null;
 let lectures = [];
 let serverOnline = false;
@@ -364,6 +376,7 @@ let pendingWorkspaceTab = null;
 let pendingSearch = "";
 let pendingChatPrompt = null;
 const chats = {};
+const personalLectures = () => lectures.filter((lecture) => !lecture.is_shared_classroom_resource);
 
 async function api(path, opts = {}) {
   const method = String(opts.method || "GET").toUpperCase();
@@ -392,6 +405,18 @@ async function api(path, opts = {}) {
 }
 const send = (method, path, body) => api(path, { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}) });
 const post = (p, b) => send("POST", p, b);
+const makeSubmissionId = () => {
+  try { if (window.crypto?.randomUUID) return window.crypto.randomUUID(); } catch {}
+  return `${Date.now()}-${Math.random().toString(36).slice(2)}-${Math.random().toString(36).slice(2)}`;
+};
+const recordStudyActivity = (lectureId, eventType) => {
+  if (currentUser?.role !== "student" || !lectureId) return;
+  post("/activity/events", {
+    lecture_id: String(lectureId),
+    event_type: eventType,
+    event_key: `${eventType}:${makeSubmissionId()}`,
+  }).catch(() => {});
+};
 
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const isTransientGenerationError = (error) =>
@@ -565,7 +590,7 @@ async function route() {
   document.querySelector(".app")?.classList.toggle("settings-mode", page === "settings");
   const isLegalPage = page === "privacy" || page === "terms";
   document.querySelector(".app")?.classList.toggle("legal-mode", isLegalPage);
-  const labels = { dashboard: "Overview", lectures: "My Lectures", workspace: "Study Workspace", settings: "Settings", privacy: "Privacy policy", terms: "Terms and conditions", farms: "Farm data", admin: "Administration" };
+  const labels = { dashboard: "Overview", lectures: "My Lectures", workspace: "Study Workspace", classrooms: "My Classrooms", settings: "Settings", privacy: "Privacy policy", terms: "Terms and conditions", farms: "Farm data", admin: "Administration" };
   $("#top-page").textContent = labels[page] || "Overview";
   if (isLegalPage) {
     updateShell();
@@ -578,12 +603,20 @@ async function route() {
     renderAuthScreen(authMode);
     return;
   }
-  if (currentUser.role === "farmer" && page !== "farms") {
+  if (currentUser.role === "farmer" && page !== "farms" && page !== "settings") {
     location.hash = "#/farms";
     return;
   }
   if (currentUser.role === "student" && (page === "farms" || page === "admin")) {
     location.hash = "#/dashboard";
+    return;
+  }
+  if (currentUser.role === "admin" && page === "classrooms") {
+    location.hash = "#/admin";
+    return;
+  }
+  if (currentUser.role === "farmer" && page === "classrooms") {
+    location.hash = "#/farms";
     return;
   }
   if (currentUser.role === "admin" && page === "farms") {
@@ -606,6 +639,10 @@ async function route() {
   }
   if (page === "settings") {
     viewSettings();
+    return;
+  }
+  if (page === "classrooms") {
+    await viewClassrooms(id);
     return;
   }
   if (id) { current = id; store.set("lecture", id); }
@@ -632,7 +669,7 @@ async function route() {
   const views = { dashboard: viewDashboard, lectures: viewLibrary, workspace: viewWorkspace };
   (views[page] || viewDashboard)();
   renderInfo();
-  $("#nav-count").textContent = lectures.length;
+  $("#nav-count").textContent = personalLectures().length;
 }
 window.addEventListener("hashchange", route);
 const newLectureNav = document.querySelector(".new-lecture-nav");
@@ -650,9 +687,10 @@ function updateShell() {
     dashboard: signedIn && currentUser.role !== "farmer",
     lectures: signedIn && currentUser.role !== "farmer",
     workspace: signedIn && currentUser.role !== "farmer",
+    classrooms: signedIn && ["student", "faculty"].includes(currentUser.role),
     farms: signedIn && currentUser.role === "farmer",
     admin: signedIn && currentUser.role === "admin",
-    settings: signedIn && currentUser.role !== "farmer",
+    settings: signedIn,
   };
   Object.entries(links).forEach(([name, visible]) => {
     const node = document.querySelector(`#nav [data-r="${name}"]`);
@@ -684,7 +722,7 @@ function renderAuthScreen(mode = "login", message = "") {
           ${isRegister ? `<label>Full name<input name="display_name" required maxlength="100" autocomplete="name" placeholder="Your name"></label>` : ""}
           <label>Email address<input name="email" type="email" required maxlength="254" autocomplete="email" placeholder="you@example.com"></label>
           <label>Password<input name="password" type="password" required minlength="${isRegister ? 12 : 1}" maxlength="256" autocomplete="${isRegister ? "new-password" : "current-password"}" placeholder="${isRegister ? "At least 12 characters" : "Your password"}"></label>
-          ${isRegister ? `<label>Account type<select name="role"><option value="student">Student</option><option value="faculty">Faculty</option></select></label>` : ""}
+          ${isRegister ? `<label>Account type<select name="role" id="register-role"><option value="student">Student</option><option value="faculty">Faculty</option></select></label><div id="registration-classroom-code-wrap"><label>Classroom invitation code (optional)<input name="classroom_code" maxlength="32" autocomplete="off" placeholder="CSD-ABCDE-FGHIJ"></label><small class="form-help">Join a faculty classroom now, or leave this blank and join later.</small></div>` : ""}
           <p class="auth-message" id="auth-message" role="alert" ${message ? "" : "hidden"}>${esc(message)}</p>
           <button class="btn auth-submit" type="submit">${isRegister ? "Create account" : "Sign in"}</button>
         </form>
@@ -696,6 +734,15 @@ function renderAuthScreen(mode = "login", message = "") {
   document.querySelectorAll("[data-auth-mode]").forEach((button) => {
     button.onclick = () => renderAuthScreen(button.dataset.authMode);
   });
+  const registerRole = $("#register-role");
+  if (registerRole) {
+    const syncClassroomCodeVisibility = () => {
+      const wrapper = $("#registration-classroom-code-wrap");
+      if (wrapper) wrapper.hidden = registerRole.value !== "student";
+    };
+    registerRole.addEventListener("change", syncClassroomCodeVisibility);
+    syncClassroomCodeVisibility();
+  }
   $("#auth-form").onsubmit = async (event) => {
     event.preventDefault();
     const form = event.currentTarget;
@@ -713,6 +760,8 @@ function renderAuthScreen(mode = "login", message = "") {
       if (isRegister) {
         payload.display_name = String(fd.get("display_name") || "").trim();
         payload.role = String(fd.get("role") || "student");
+        const classroomCode = String(fd.get("classroom_code") || "").trim();
+        if (payload.role === "student" && classroomCode) payload.classroom_code = classroomCode;
       }
       const result = await api(isRegister ? "/auth/register" : "/auth/login", {
         method: "POST",
@@ -726,6 +775,9 @@ function renderAuthScreen(mode = "login", message = "") {
       updateShell();
       location.hash = currentUser.role === "farmer" ? "#/farms" : "#/dashboard";
       route();
+      if (result.classroom && !result.classroom.already_member) {
+        toast(`Joined ${result.classroom.classroom_name}.`);
+      }
     } catch (error) {
       messageNode.textContent = error.message || "Unable to authenticate. Please try again.";
       messageNode.hidden = false;
@@ -915,6 +967,659 @@ async function viewAdmin() {
 }
 
 
+async function viewClassrooms(classroomId = null) {
+  if (currentUser?.role === "faculty") {
+    if (classroomId) {
+      await viewFacultyClassroomDetail(classroomId);
+    } else {
+      await viewFacultyClassrooms();
+    }
+    return;
+  }
+  if (currentUser?.role === "student") {
+    if (classroomId) {
+      await viewStudentClassroomDetail(classroomId);
+    } else {
+      await viewStudentClassrooms();
+    }
+    return;
+  }
+  location.hash = currentUser?.role === "admin" ? "#/admin" : "#/dashboard";
+}
+
+async function viewFacultyClassrooms() {
+  const startedAt = routeSeq;
+  updateShell();
+  $("#view").innerHTML = `
+    <section class="classrooms-page">
+      <header class="page-head"><div><div class="eyebrow">FACULTY WORKSPACE</div><h1>My Classrooms</h1><p>Create classrooms, invite students, and manage your enrolled learners.</p></div></header>
+      <section class="classroom-create-panel">
+        <div class="classroom-section-heading"><div><h2>Create a classroom</h2><p>Set up a subject group for your students.</p></div></div>
+        <form id="classroom-create-form" class="classroom-form">
+          <label>Classroom name<input name="name" maxlength="100" required placeholder="e.g. Data Structures – Semester 3"></label>
+          <label>Subject<input name="subject" maxlength="100" required placeholder="e.g. Data Structures and Algorithms"></label>
+          <label>Department<input name="department" maxlength="100" placeholder="e.g. Data Science"></label>
+          <label>Semester<input name="semester" maxlength="30" placeholder="e.g. Semester 3"></label>
+          <label>Academic year<input name="academic_year" maxlength="30" placeholder="e.g. 2026–2027"></label>
+          <div class="classroom-form-actions"><button class="btn" type="submit">Create classroom</button><span id="classroom-create-status" role="status"></span></div>
+        </form>
+      </section>
+      <section class="classroom-list-section"><div class="classroom-section-heading"><div><h2>Your classrooms</h2><p>Only classrooms created by your faculty account appear here.</p></div></div><div id="faculty-classroom-list"><p class="empty">Loading classrooms...</p></div></section>
+    </section>`;
+
+  $("#classroom-create-form").onsubmit = async (event) => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const submit = form.querySelector('button[type="submit"]');
+    const status = $("#classroom-create-status");
+    const payload = Object.fromEntries(new FormData(form).entries());
+    submit.disabled = true;
+    status.textContent = "Creating...";
+    try {
+      const created = await post("/faculty/classrooms", payload);
+      toast("Classroom created.");
+      location.hash = `#/classrooms/${encodeURIComponent(created.id)}`;
+    } catch (error) {
+      status.textContent = error.message || "Could not create classroom.";
+      submit.disabled = false;
+    }
+  };
+
+  try {
+    const classrooms = await api("/classrooms");
+    if (startedAt !== routeSeq) return;
+    const target = $("#faculty-classroom-list");
+    if (!classrooms.length) {
+      target.innerHTML = `<div class="classroom-empty"><div class="classroom-empty-icon">${ico("users")}</div><strong>No classrooms yet</strong><p>Create your first classroom, then generate an invitation code for students.</p></div>`;
+      return;
+    }
+    target.innerHTML = `<div class="classroom-card-grid">${classrooms.map((item) => `
+      <article class="classroom-card">
+        <div class="classroom-card-top"><span class="classroom-card-icon">${ico("book-open")}</span><span class="classroom-status">${item.is_active ? "Active" : "Inactive"}</span></div>
+        <h3>${esc(item.name)}</h3><p class="classroom-subject">${esc(item.subject)}</p>
+        <div class="classroom-meta">${[item.department, item.semester, item.academic_year].filter(Boolean).map((value) => `<span>${esc(value)}</span>`).join("")}</div>
+        <div class="classroom-stats"><span><strong>${Number(item.student_count) || 0}</strong> students</span><span><strong>${Number(item.active_invite_count) || 0}</strong> active codes</span></div>
+        <a class="btn btn-sm" href="#/classrooms/${encodeURIComponent(item.id)}">Manage classroom ${ico("arrow-right")}</a>
+      </article>`).join("")}</div>`;
+  } catch (error) {
+    if (startedAt !== routeSeq) return;
+    $("#faculty-classroom-list").innerHTML = `<p class="classroom-error" role="alert">${esc(error.message)}</p>`;
+  }
+}
+
+async function viewFacultyClassroomDetail(classroomId, generatedInvite = null) {
+  const startedAt = routeSeq;
+  updateShell();
+  $("#view").innerHTML = `<section class="classrooms-page"><a class="classroom-back-link" href="#/classrooms">${ico("arrow-right")} All classrooms</a><p class="empty">Loading classroom...</p></section>`;
+  try {
+    const classroom = await api(`/faculty/classrooms/${encodeURIComponent(classroomId)}`);
+    if (startedAt !== routeSeq) return;
+    const inviteNotice = generatedInvite ? `
+      <div class="classroom-generated-code" role="status">
+        <div><strong>New invitation code</strong><p>Copy and share this code with your students. It is shown only now; generate a new one if you lose it.</p></div>
+        <div class="classroom-code-row"><code>${esc(generatedInvite.code)}</code><button type="button" class="btn btn-sm" data-copy-classroom-code="${esc(generatedInvite.code)}">${ico("copy")} Copy code</button></div>
+      </div>` : "";
+    const inviteRows = classroom.invites.length ? classroom.invites.map((invite) => `
+      <div class="classroom-invite-row"><div><strong>${esc(invite.status.replaceAll("_", " ").replace(/^./, (c) => c.toUpperCase()))}</strong><small>${Number(invite.uses_count) || 0}${invite.max_uses == null ? " uses" : ` / ${invite.max_uses} uses`} · Expires ${esc(fmt(invite.expires_at) || "Never")}</small></div>${invite.status === "active" ? `<button type="button" class="ghost sm danger" data-revoke-invite="${esc(invite.id)}">Revoke</button>` : ""}</div>`).join("") : `<p class="empty">No invitation codes have been generated.</p>`;
+    const studentRows = classroom.students.length ? classroom.students.map((student) => `
+      <div class="classroom-student-row"><span class="classroom-student-avatar">${esc((student.display_name || student.email).trim().charAt(0).toUpperCase())}</span><div class="classroom-student-copy"><strong>${esc(student.display_name)}</strong><small>${esc(student.email)} · Joined ${esc(fmt(student.joined_at))}</small></div><button type="button" class="ghost sm danger" data-remove-student="${Number(student.id)}">Remove</button></div>`).join("") : `<p class="empty">No students have joined this classroom yet.</p>`;
+
+    $("#view").innerHTML = `
+      <section class="classrooms-page">
+        <a class="classroom-back-link" href="#/classrooms">${ico("arrow-left")} All classrooms</a>
+        <header class="classroom-detail-head"><div><div class="eyebrow">FACULTY CLASSROOM</div><h1>${esc(classroom.name)}</h1><p>${esc(classroom.subject)}${classroom.department ? ` · ${esc(classroom.department)}` : ""}</p><div class="classroom-meta">${[classroom.semester, classroom.academic_year].filter(Boolean).map((value) => `<span>${esc(value)}</span>`).join("")}</div></div><div class="classroom-detail-count"><strong>${Number(classroom.student_count) || 0}</strong><span>Enrolled students</span></div></header>
+        ${inviteNotice}
+        <div class="classroom-detail-grid">
+          <section class="classroom-panel"><div class="classroom-section-heading"><div><h2>Invitation codes</h2><p>Generate a code students can use during signup or later.</p></div></div>
+            <form id="classroom-invite-form" class="classroom-form classroom-invite-form"><label>Expires in days<input type="number" name="expires_in_days" min="1" max="365" value="30" required></label><label>Maximum uses<input type="number" name="max_uses" min="1" max="5000" value="100" required></label><button type="submit" class="btn">${ico("plus")} Generate code</button></form>
+            <div class="classroom-invite-list">${inviteRows}</div>
+          </section>
+          <section class="classroom-panel"><div class="classroom-section-heading"><div><h2>Enrolled students</h2><p>Only students in this classroom are visible here.</p></div></div><div class="classroom-student-list">${studentRows}</div></section>
+          <section class="classroom-panel classroom-content-panel"><div class="classroom-section-heading"><div><h2>Shared learning materials</h2><p>Share one of your processed lectures with enrolled students. They can open it in the existing RAG study workspace.</p></div></div>
+            <form id="classroom-resource-form" class="classroom-form classroom-resource-form"><label>Choose your lecture<select name="lecture_id" id="classroom-resource-lecture" required><option value="">Loading your lectures...</option></select></label><button type="submit" class="btn">${ico("share-2")} Share lecture</button></form>
+            <div class="classroom-resource-list">${(classroom.resources || []).length ? classroom.resources.map((resource) => `<div class="classroom-resource-row"><div><strong>${esc(resource.lecture_title)}</strong><small>${esc(resource.content_type || "lecture")} · ${Number(resource.num_chunks) || 0} indexed chunks · Shared ${esc(fmt(resource.shared_at))}</small></div><a class="ghost sm" href="#/workspace/${encodeURIComponent(resource.lecture_id)}">Open</a><button type="button" class="ghost sm danger" data-unshare-resource="${esc(resource.id)}">Unshare</button></div>`).join("") : `<p class="empty">No learning materials have been shared with this classroom.</p>`}</div>
+          </section>
+          <section class="classroom-panel classroom-content-panel"><div class="classroom-section-heading"><div><h2>Classroom announcements</h2><p>Post updates and important information for enrolled students.</p></div></div>
+            <form id="classroom-announcement-form" class="classroom-form classroom-announcement-form"><label>Announcement title<input name="title" maxlength="120" required placeholder="e.g. Transformer lecture uploaded"></label><label class="classroom-full-row">Message<textarea name="body" maxlength="5000" rows="4" required placeholder="Write your announcement..."></textarea></label><label class="classroom-pin-label"><input type="checkbox" name="is_pinned"> Pin this announcement</label><button type="submit" class="btn">${ico("megaphone")} Publish announcement</button></form>
+            <div class="classroom-announcement-list">${(classroom.announcements || []).length ? classroom.announcements.map((item) => `<article class="classroom-announcement-row"><div class="classroom-announcement-top"><strong>${esc(item.title)}</strong><span>${item.is_pinned ? "Pinned · " : ""}${esc(fmt(item.created_at))}</span></div><p>${esc(item.body)}</p><div class="classroom-row-actions"><button type="button" class="ghost sm" data-edit-announcement="${esc(item.id)}">Edit</button><button type="button" class="ghost sm danger" data-delete-announcement="${esc(item.id)}">Delete</button></div></article>`).join("") : `<p class="empty">No announcements have been published.</p>`}</div>
+          </section>
+          <section class="classroom-panel classroom-phase3-panel"><div class="classroom-section-heading"><div><h2>Student learning activity</h2><p>Recent activity on shared classroom lectures. Private uploads and Chat content are not shown.</p></div></div><div id="classroom-activity-feed"><p class="empty">Loading activity...</p></div></section>
+          <section class="classroom-panel classroom-phase3-panel"><div class="classroom-section-heading"><div><h2>Quiz attempts</h2><p>Scores are calculated and saved by the server after students submit their answers.</p></div></div><div id="classroom-quiz-attempts"><p class="empty">Loading quiz attempts...</p></div></section>
+          <section class="classroom-panel classroom-phase4-panel"><div class="classroom-section-heading"><div><h2>Classroom performance overview</h2><p>Analytics are calculated from saved classroom activity and server-graded quiz attempts. Activity counts reflect recorded actions, not time spent or proof of completion.</p></div><a class="btn btn-sm" href="${API}/api/faculty/classrooms/${encodeURIComponent(classroomId)}/reports/progress.csv">${ico("download")} Export class report</a></div><div id="classroom-analytics"><p class="empty">Loading classroom analytics...</p></div></section>
+          <section id="classroom-student-report-panel" class="classroom-panel classroom-phase4-panel classroom-student-report" hidden><div class="classroom-section-heading"><div><h2 id="classroom-student-report-title">Student progress</h2><p id="classroom-student-report-subtitle">Individual activity and quiz performance.</p></div><div class="classroom-report-actions"><a id="classroom-student-report-download" class="btn btn-sm" href="#">${ico("download")} Export student report</a><button type="button" id="classroom-student-report-close" class="ghost sm">Close</button></div></div><div id="classroom-student-report-content"></div></section>
+          <section class="classroom-panel classroom-phase5-panel"><div class="classroom-section-heading"><div><h2>AI weak-topic identification</h2><p>Classifies quiz questions into topics and highlights topics with at least three recorded answers and below 70% accuracy. Scores remain based on server-graded quiz results.</p></div><button type="button" id="classroom-analyze-weak-topics" class="btn btn-sm">${ico("sparkles")} Analyze topics</button></div><div id="classroom-weak-topics"><p class="empty">Loading topic analysis...</p></div></section>
+          <section class="classroom-panel classroom-phase5-panel"><div class="classroom-section-heading"><div><h2>AI question paper generator</h2><p>Generate a faculty-only draft grounded in a lecture already shared with this classroom.</p></div></div>
+            <form id="classroom-question-paper-form" class="classroom-form classroom-question-paper-form"><label>Source lecture<select name="lecture_id" required>${(classroom.resources || []).map((resource) => `<option value="${esc(resource.lecture_id)}">${esc(resource.lecture_title)}</option>`).join("") || `<option value="">Share a lecture first</option>`}</select></label><label>Paper title<input name="title" maxlength="160" value="${esc(`${classroom.subject || classroom.name} – Practice Paper`)}" required></label><label>Difficulty<select name="difficulty"><option value="mixed">Mixed</option><option value="easy">Easy</option><option value="medium">Medium</option><option value="hard">Hard</option></select></label><label>Question type<select name="question_type"><option value="mixed">Mixed</option><option value="mcq">MCQ</option><option value="short_answer">Short answer</option><option value="long_answer">Long answer</option></select></label><label>Number of questions<input name="num_questions" type="number" min="1" max="12" value="5" required></label><label>Marks per question<input name="marks_per_question" type="number" min="1" max="20" value="2" required></label><button type="submit" class="btn" ${(classroom.resources || []).length ? "" : "disabled"}>${ico("file-text")} Generate draft</button></form>
+            <div id="classroom-question-paper-result" class="classroom-phase5-output"></div><div id="classroom-question-paper-history"><p class="empty">Loading saved question papers...</p></div>
+          </section>
+          <section class="classroom-panel classroom-phase5-panel"><div class="classroom-section-heading"><div><h2>Classroom doubts and questions</h2><p>Student questions linked to this classroom. Faculty responses are visible to enrolled students.</p></div></div><div id="classroom-doubts-list"><p class="empty">Loading student questions...</p></div></section>
+          <section class="classroom-panel classroom-phase5-panel"><div class="classroom-section-heading"><div><h2>Faculty intervention suggestions</h2><p>Transparent review prompts based on recorded quiz performance and tracked shared-resource activity. These are not diagnoses or attendance records.</p></div><button type="button" id="classroom-refresh-interventions" class="btn btn-sm">${ico("refresh-cw")} Refresh suggestions</button></div><div id="classroom-interventions"><p class="empty">Loading intervention suggestions...</p></div></section>
+        </div>
+      </section>`;
+
+    const inviteForm = $("#classroom-invite-form");
+    inviteForm.onsubmit = async (event) => {
+      event.preventDefault();
+      const submit = inviteForm.querySelector('button[type="submit"]');
+      const formData = new FormData(inviteForm);
+      const maxUses = Number(formData.get("max_uses"));
+      submit.disabled = true;
+      try {
+        const invite = await post(`/faculty/classrooms/${encodeURIComponent(classroomId)}/invites`, {
+          expires_in_days: Number(formData.get("expires_in_days")),
+          max_uses: maxUses,
+        });
+        toast("Invitation code generated.");
+        await viewFacultyClassroomDetail(classroomId, invite);
+      } catch (error) {
+        toast(error.message || "Could not generate invitation code.");
+        submit.disabled = false;
+      }
+    };
+
+    const resourceForm = $("#classroom-resource-form");
+    const resourceSelect = $("#classroom-resource-lecture");
+    const ownLectures = await api("/lectures");
+    if (resourceSelect) {
+      const existingLectureIds = new Set((classroom.resources || []).map((resource) => String(resource.lecture_id)));
+      const available = ownLectures.filter((lecture) => !existingLectureIds.has(String(lecture.id)));
+      resourceSelect.innerHTML = `<option value="">Select a lecture to share</option>${available.map((lecture) => `<option value="${esc(lecture.id)}">${esc(lecture.title)}</option>`).join("")}`;
+      if (!available.length) resourceSelect.innerHTML = `<option value="">No unshared lectures available</option>`;
+    }
+    try {
+      const activity = await api(`/faculty/classrooms/${encodeURIComponent(classroomId)}/activity?event_limit=60&attempt_limit=40`);
+      if (startedAt !== routeSeq) return;
+      const eventLabels = {
+        lecture_opened: "Opened shared lecture",
+        summary_accessed: "Accessed summary",
+        detailed_notes_accessed: "Accessed detailed notes",
+        quiz_generated: "Generated quiz",
+        quiz_attempted: "Submitted quiz",
+      };
+      const eventFeed = $("#classroom-activity-feed");
+      const attemptsFeed = $("#classroom-quiz-attempts");
+      if (eventFeed) {
+        const events = Array.isArray(activity.events) ? activity.events : [];
+        eventFeed.innerHTML = events.length ? `<div class="classroom-phase3-list">${events.map((item) => {
+          const title = item.metadata?.lecture_title || item.lecture_id || "Classroom lecture";
+          const result = item.event_type === "quiz_attempted" && Number.isFinite(Number(item.metadata?.score))
+            ? ` · ${Number(item.metadata.score)}/${Number(item.metadata.total) || 0}` : "";
+          return `<article class="classroom-phase3-row"><div><strong>${esc(item.student_name || "Student")}</strong><small>${esc(eventLabels[item.event_type] || item.event_type)} · ${esc(title)}${result}</small></div><time>${esc(fmt(item.occurred_at))}</time></article>`;
+        }).join("")}</div>` : `<p class="empty">No learning activity recorded yet. Activity appears when enrolled students use shared classroom lectures.</p>`;
+      }
+      if (attemptsFeed) {
+        const attempts = Array.isArray(activity.quiz_attempts) ? activity.quiz_attempts : [];
+        attemptsFeed.innerHTML = attempts.length ? `<div class="classroom-phase3-list">${attempts.map((item) => `<article class="classroom-phase3-row"><div><strong>${esc(item.student_name || "Student")}</strong><small>${esc(item.lecture_title || item.lecture_id || "Lecture")} · ${Number(item.question_count) || 0} questions</small></div><span class="classroom-score-value">${Number(item.score) || 0}/${Number(item.question_count) || 0} · ${Math.round(Number(item.percentage) || 0)}%</span><time>${esc(fmt(item.attempted_at))}</time></article>`).join("")}</div>` : `<p class="empty">No quiz attempts have been submitted yet.</p>`;
+      }
+    } catch (activityError) {
+      const eventFeed = $("#classroom-activity-feed");
+      const attemptsFeed = $("#classroom-quiz-attempts");
+      if (eventFeed) eventFeed.innerHTML = `<p class="classroom-error">${esc(activityError.message || "Could not load activity.")}</p>`;
+      if (attemptsFeed) attemptsFeed.innerHTML = `<p class="classroom-error">${esc(activityError.message || "Could not load quiz attempts.")}</p>`;
+    }
+    // Phase 4: read-only class and individual student analytics.
+    try {
+      const analytics = await api(`/faculty/classrooms/${encodeURIComponent(classroomId)}/analytics`);
+      if (startedAt !== routeSeq) return;
+      const target = $("#classroom-analytics");
+      const overview = analytics.overview || {};
+      const avg = overview.average_quiz_percentage == null ? "—" : `${Number(overview.average_quiz_percentage).toFixed(1)}%`;
+      const kpis = [
+        ["Enrolled students", overview.total_students || 0],
+        ["Active in last 7 days", overview.active_students_7d || 0],
+        ["Learning activity events", overview.total_activity_events || 0],
+        ["Quiz attempts", overview.total_quiz_attempts || 0],
+        ["Average quiz score", avg],
+      ];
+      const students = Array.isArray(analytics.students) ? analytics.students : [];
+      const trend = Array.isArray(analytics.weekly_quiz_trend) ? analytics.weekly_quiz_trend : [];
+      const distribution = Array.isArray(overview.score_distribution) ? overview.score_distribution : [];
+      const activityByType = overview.activity_by_type || {};
+      const activityLabels = {
+        lecture_opened: "Opened shared lecture",
+        summary_accessed: "Accessed Summary",
+        detailed_notes_accessed: "Accessed Detailed Notes",
+        quiz_generated: "Generated quiz",
+        quiz_attempted: "Submitted quiz",
+      };
+      const activityBreakdown = Object.entries(activityByType).sort((a, b) => Number(b[1]) - Number(a[1]));
+      const maxDistribution = Math.max(1, ...distribution.map((item) => Number(item.attempts) || 0));
+      target.innerHTML = `
+        <div class="classroom-analytics-kpis">${kpis.map(([label, value]) => `<article class="classroom-analytics-kpi"><small>${esc(label)}</small><strong>${esc(value)}</strong></article>`).join("")}</div>
+        <div class="classroom-analytics-columns">
+          <section class="classroom-analytics-subpanel"><h3>Weekly quiz performance</h3><p>Average score by the week of submission. Empty weeks mean no quiz attempts were recorded.</p>
+            <div class="classroom-trend-list">${trend.map((item) => `<div class="classroom-trend-row"><span>${esc(fmt(`${item.week_start}T12:00:00`))}</span><div class="classroom-trend-track"><i style="width:${item.average_percentage == null ? 0 : Math.max(0, Math.min(100, Number(item.average_percentage)))}%"></i></div><strong>${item.average_percentage == null ? "—" : `${Number(item.average_percentage).toFixed(1)}%`}</strong><small>${Number(item.attempts) || 0} attempts</small></div>`).join("")}</div>
+          </section>
+          <section class="classroom-analytics-subpanel"><h3>Quiz score distribution</h3><p>Distribution of submitted quiz attempts, not student completion.</p>
+            <div class="classroom-distribution-list">${distribution.map((item) => `<div class="classroom-distribution-row"><span>${esc(item.range)}</span><div class="classroom-distribution-track"><i style="width:${Math.max(0, Math.min(100, (Number(item.attempts) || 0) / maxDistribution * 100))}%"></i></div><strong>${Number(item.attempts) || 0}</strong></div>`).join("")}</div>
+          </section>
+          <section class="classroom-analytics-subpanel"><h3>Learning activity breakdown</h3><p>Tracked actions across currently enrolled students.</p>
+            ${activityBreakdown.length ? `<div class="classroom-activity-breakdown">${activityBreakdown.map(([type, count]) => `<div><span>${esc(activityLabels[type] || type.replaceAll("_", " "))}</span><strong>${Number(count) || 0}</strong></div>`).join("")}</div>` : `<p class="empty">No tracked learning activity yet.</p>`}
+          </section>
+        </div>
+        <section class="classroom-performance-table-wrap"><div class="classroom-section-heading"><div><h3>Student performance</h3><p>Open a student to view their individual report.</p></div></div>
+          ${students.length ? `<div class="classroom-table-scroll"><table class="classroom-performance-table"><thead><tr><th>Student</th><th>Activity</th><th>Lectures</th><th>Quiz attempts</th><th>Average score</th><th>Latest score</th><th>Last active</th><th></th></tr></thead><tbody>${students.map((student) => `<tr><td><strong>${esc(student.display_name || "Student")}</strong><small>${esc(student.email || "")}</small></td><td>${Number(student.activity_count) || 0}</td><td>${Number(student.lectures_accessed) || 0}</td><td>${Number(student.quiz_attempts) || 0}</td><td>${student.average_quiz_percentage == null ? "—" : `${Number(student.average_quiz_percentage).toFixed(1)}%`}</td><td>${student.latest_quiz_percentage == null ? "—" : `${Number(student.latest_quiz_percentage).toFixed(1)}%`}</td><td>${student.last_active_at ? esc(fmt(student.last_active_at)) : "Never"}</td><td><button type="button" class="ghost sm" data-open-student-performance="${Number(student.id)}">View report</button></td></tr>`).join("")}</tbody></table></div>` : `<p class="empty">No enrolled students are available for analytics yet.</p>`}
+        </section>`;
+
+      target.querySelectorAll("[data-open-student-performance]").forEach((button) => {
+        button.onclick = async () => {
+          const studentId = Number(button.dataset.openStudentPerformance);
+          const reportPanel = $("#classroom-student-report-panel");
+          const reportTarget = $("#classroom-student-report-content");
+          if (!studentId || !reportPanel || !reportTarget) return;
+          button.disabled = true;
+          reportTarget.innerHTML = `<p class="empty">Loading student report...</p>`;
+          reportPanel.hidden = false;
+          try {
+            const report = await api(`/faculty/classrooms/${encodeURIComponent(classroomId)}/students/${studentId}/performance`);
+            if (startedAt !== routeSeq) return;
+            const profile = report.student || {};
+            const performance = report.performance || {};
+            $("#classroom-student-report-title").textContent = `${profile.display_name || "Student"} – Progress report`;
+            $("#classroom-student-report-subtitle").textContent = `${profile.email || ""} · Joined ${fmt(profile.joined_at)}`;
+            $("#classroom-student-report-download").href = `${API}/api/faculty/classrooms/${encodeURIComponent(classroomId)}/students/${studentId}/report.csv`;
+            const activityRows = (report.recent_activity || []).map((event) => {
+              const title = event.metadata?.lecture_title || event.lecture_id || "Shared lecture";
+              return `<article class="classroom-phase3-row"><div><strong>${esc((event.event_type || "").replaceAll("_", " "))}</strong><small>${esc(title)}</small></div><time>${esc(fmt(event.occurred_at))}</time></article>`;
+            }).join("");
+            const quizRows = (report.quiz_attempts || []).map((attempt) => `<tr><td>${esc(attempt.lecture_title || attempt.lecture_id || "Lecture")}</td><td>${Number(attempt.score) || 0}/${Number(attempt.question_count) || 0}</td><td>${Number(attempt.percentage).toFixed(1)}%</td><td>${esc(fmt(attempt.attempted_at))}</td></tr>`).join("");
+            reportTarget.innerHTML = `
+              <div class="classroom-analytics-kpis classroom-student-kpis">
+                <article class="classroom-analytics-kpi"><small>Activity events</small><strong>${Number(performance.activity_count) || 0}</strong></article>
+                <article class="classroom-analytics-kpi"><small>Shared lectures accessed</small><strong>${Number(performance.lectures_accessed) || 0}</strong></article>
+                <article class="classroom-analytics-kpi"><small>Quiz attempts</small><strong>${Number(performance.quiz_attempts) || 0}</strong></article>
+                <article class="classroom-analytics-kpi"><small>Average quiz score</small><strong>${performance.average_quiz_percentage == null ? "—" : `${Number(performance.average_quiz_percentage).toFixed(1)}%`}</strong></article>
+                <article class="classroom-analytics-kpi"><small>Activity in last 7 days</small><strong>${Number(performance.activity_count_7d) || 0}</strong></article>
+                <article class="classroom-analytics-kpi"><small>Latest quiz score</small><strong>${performance.latest_quiz_percentage == null ? "—" : `${Number(performance.latest_quiz_percentage).toFixed(1)}%`}</strong></article>
+              </div>
+              <div class="classroom-analytics-columns">
+                <section class="classroom-analytics-subpanel"><h3>Recent learning activity</h3>${activityRows ? `<div class="classroom-phase3-list">${activityRows}</div>` : `<p class="empty">No activity recorded for this student.</p>`}</section>
+                <section class="classroom-analytics-subpanel"><h3>Quiz history</h3>${quizRows ? `<div class="classroom-table-scroll"><table class="classroom-performance-table"><thead><tr><th>Lecture</th><th>Score</th><th>Percentage</th><th>Date</th></tr></thead><tbody>${quizRows}</tbody></table></div>` : `<p class="empty">No quiz attempts recorded.</p>`}</section>
+              </div>`;
+            reportPanel.scrollIntoView({ behavior: "smooth", block: "start" });
+          } catch (reportError) {
+            reportTarget.innerHTML = `<p class="classroom-error">${esc(reportError.message || "Could not load student report.")}</p>`;
+          } finally {
+            button.disabled = false;
+          }
+        };
+      });
+    } catch (analyticsError) {
+      const target = $("#classroom-analytics");
+      if (target) target.innerHTML = `<p class="classroom-error">${esc(analyticsError.message || "Could not load classroom analytics.")}</p>`;
+    }
+    $("#classroom-student-report-close")?.addEventListener("click", () => {
+      const panel = $("#classroom-student-report-panel");
+      if (panel) panel.hidden = true;
+    });
+
+    const weakTopicsTarget = $("#classroom-weak-topics");
+    const renderWeakTopics = (report = {}) => {
+      const topics = Array.isArray(report.topics) ? report.topics : [];
+      const unclassified = Number(report.unclassified_responses) || 0;
+      const hasPending = Boolean(report.has_pending_classification ?? report.pending_classification_batch_remaining);
+      if (!weakTopicsTarget) return;
+      const statusNote = hasPending
+        ? `<p class="classroom-phase5-footnote">Older quiz questions remain without a topic label. Select Analyze topics again to process the next small batch.</p>`
+        : (unclassified ? `<p class="classroom-phase5-footnote">${unclassified} response(s) could not be reliably assigned to a topic and are excluded from topic accuracy.</p>` : "");
+      weakTopicsTarget.innerHTML = topics.length ? `<div class="classroom-table-scroll"><table class="classroom-performance-table"><thead><tr><th>Topic</th><th>Accuracy</th><th>Correct / responses</th><th>Students affected</th><th>Review</th></tr></thead><tbody>${topics.map((item) => `<tr><td><strong>${esc(item.topic)}</strong><small>${esc((item.lecture_titles || []).slice(0, 2).join(", "))}</small></td><td>${Number(item.accuracy).toFixed(1)}%</td><td>${Number(item.correct_answers) || 0}/${Number(item.responses) || 0}</td><td>${Number(item.students_impacted) || 0}</td><td>${item.needs_attention ? `<span class="classroom-phase5-flag">Needs review</span>` : `<span class="classroom-phase5-muted">On track</span>`}</td></tr>`).join("")}</tbody></table></div><p class="classroom-phase5-footnote">A class topic is flagged only after at least 3 answers. Accuracy is calculated from saved quiz submissions; older unlabelled questions are classified by AI from the question content, not by changing their scores.</p>${statusNote}` : `<div class="classroom-empty"><strong>No topic-level quiz data yet</strong><p>Students need to submit quizzes. Select Analyze topics to classify legacy questions that were generated before topic labels were added.</p></div>${statusNote}`;
+    };
+    const loadWeakTopics = async () => {
+      try { renderWeakTopics(await api(`/faculty/classrooms/${encodeURIComponent(classroomId)}/weak-topics`)); }
+      catch (error) { if (weakTopicsTarget) weakTopicsTarget.innerHTML = `<p class="classroom-error">${esc(error.message || "Could not load topic analysis.")}</p>`; }
+    };
+    await loadWeakTopics();
+    $("#classroom-analyze-weak-topics")?.addEventListener("click", async (event) => {
+      const button = event.currentTarget;
+      button.disabled = true;
+      button.textContent = "Analyzing...";
+      try {
+        const report = await post(`/faculty/classrooms/${encodeURIComponent(classroomId)}/weak-topics/analyze`, {});
+        renderWeakTopics(report);
+        toast(`${Number(report.newly_classified_questions) || 0} older quiz question(s) classified.`);
+      } catch (error) {
+        toast(error.message || "Could not analyze quiz topics.");
+      } finally {
+        button.disabled = false;
+        button.innerHTML = `${ico("sparkles")} Analyze topics`;
+      }
+    });
+
+    const paperResultTarget = $("#classroom-question-paper-result");
+    const renderQuestionPaper = (paper) => {
+      if (!paperResultTarget || !paper) return;
+      const questions = Array.isArray(paper.questions) ? paper.questions : [];
+      paperResultTarget.innerHTML = `<article class="classroom-paper-preview"><div class="classroom-section-heading"><div><h3>${esc(paper.title || "Question Paper")}</h3><p>${esc(paper.lecture_title || "Lecture")} · ${Number(paper.question_count) || questions.length} questions · ${Number(paper.total_marks) || 0} marks</p></div><span class="classroom-phase5-muted">Faculty-only draft</span></div><p>${esc(paper.instructions || "Answer all questions.")}</p>${questions.map((item) => `<section class="classroom-paper-question"><div><strong>Q${Number(item.number) || 0}. ${esc(item.question)}</strong><small>${esc(item.topic || "Topic") } · ${esc((item.type || "").replaceAll("_", " "))} · ${Number(item.marks) || 0} marks</small></div>${item.type === "mcq" ? `<div class="classroom-paper-options">${Object.entries(item.options || {}).map(([key, value]) => `<span><b>${esc(key)}.</b> ${esc(value)}</span>`).join("")}</div><details><summary>Answer and marking guide</summary><p><strong>Correct option:</strong> ${esc(item.correct_answer || "—")}</p><p>${esc(item.answer_guide || "")}</p></details>` : `<details><summary>Model answer / marking guide</summary><p>${esc(item.answer_guide || "")}</p></details>`}</section>`).join("")}</article>`;
+    };
+    const loadQuestionPaperHistory = async () => {
+      const target = $("#classroom-question-paper-history");
+      if (!target) return;
+      try {
+        const data = await api(`/faculty/classrooms/${encodeURIComponent(classroomId)}/question-papers`);
+        const papers = data.papers || [];
+        target.innerHTML = papers.length ? `<div class="classroom-paper-history"><h3>Saved drafts</h3>${papers.map((paper) => `<button type="button" class="classroom-paper-history-row" data-open-question-paper="${esc(paper.id)}"><span><strong>${esc(paper.title)}</strong><small>${esc(paper.lecture_title)} · ${Number(paper.question_count) || 0} questions · ${Number(paper.total_marks) || 0} marks</small></span><time>${esc(fmt(paper.created_at))}</time></button>`).join("")}</div>` : `<p class="empty">No question papers generated yet.</p>`;
+        target.querySelectorAll("[data-open-question-paper]").forEach((button) => {
+          button.onclick = async () => {
+            button.disabled = true;
+            try { renderQuestionPaper(await api(`/faculty/classrooms/${encodeURIComponent(classroomId)}/question-papers/${encodeURIComponent(button.dataset.openQuestionPaper)}`)); }
+            catch (error) { toast(error.message || "Could not open this question paper."); }
+            finally { button.disabled = false; }
+          };
+        });
+      } catch (error) { target.innerHTML = `<p class="classroom-error">${esc(error.message || "Could not load question-paper history.")}</p>`; }
+    };
+    await loadQuestionPaperHistory();
+    const questionPaperForm = $("#classroom-question-paper-form");
+    questionPaperForm?.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const form = event.currentTarget;
+      const formData = new FormData(form);
+      const submit = form.querySelector('button[type="submit"]');
+      submit.disabled = true;
+      if (paperResultTarget) paperResultTarget.innerHTML = `<p class="empty">Generating a lecture-grounded question paper...</p>`;
+      try {
+        const paper = await post(`/faculty/classrooms/${encodeURIComponent(classroomId)}/question-papers`, {
+          lecture_id: String(formData.get("lecture_id") || ""),
+          title: String(formData.get("title") || "Question Paper").trim(),
+          difficulty: String(formData.get("difficulty") || "mixed"),
+          question_type: String(formData.get("question_type") || "mixed"),
+          num_questions: Number(formData.get("num_questions") || 5),
+          marks_per_question: Number(formData.get("marks_per_question") || 2),
+        });
+        renderQuestionPaper(paper);
+        await loadQuestionPaperHistory();
+        toast("Question paper draft generated.");
+      } catch (error) {
+        if (paperResultTarget) paperResultTarget.innerHTML = `<p class="classroom-error">${esc(error.message || "Could not generate the question paper.")}</p>`;
+      } finally { submit.disabled = false; }
+    });
+
+    const doubtsTarget = $("#classroom-doubts-list");
+    const loadFacultyDoubts = async () => {
+      if (!doubtsTarget) return;
+      try {
+        const data = await api(`/faculty/classrooms/${encodeURIComponent(classroomId)}/doubts`);
+        const doubts = data.doubts || [];
+        doubtsTarget.innerHTML = doubts.length ? `<div class="classroom-phase5-list">${doubts.map((item) => `<article class="classroom-doubt-card"><div class="classroom-phase5-card-head"><div><strong>${esc(item.title)}</strong><small>Asked by ${esc(item.student_name || "Student")} · ${esc(fmt(item.created_at))}${item.lecture_id ? ` · Lecture ${esc(item.lecture_id)}` : ""}</small></div><span class="classroom-status">${esc(item.status)}</span></div><p>${esc(item.body)}</p>${item.faculty_response ? `<div class="classroom-doubt-response"><strong>Faculty response</strong><p>${esc(item.faculty_response)}</p></div>` : ""}<form class="classroom-doubt-reply-form" data-doubt-reply-form="${esc(item.id)}"><label>Faculty response<textarea name="response" rows="2" maxlength="5000" required>${esc(item.faculty_response || "")}</textarea></label><label>Status<select name="status"><option value="answered" ${item.status === "answered" ? "selected" : ""}>Answered</option><option value="resolved" ${item.status === "resolved" ? "selected" : ""}>Resolved</option></select></label><button class="btn btn-sm" type="submit">Save response</button></form></article>`).join("")}</div>` : `<div class="classroom-empty"><strong>No student questions yet</strong><p>Questions submitted from the student classroom will appear here.</p></div>`;
+        doubtsTarget.querySelectorAll("[data-doubt-reply-form]").forEach((form) => {
+          form.onsubmit = async (event) => {
+            event.preventDefault();
+            const data = new FormData(form);
+            const button = form.querySelector('button[type="submit"]');
+            button.disabled = true;
+            try {
+              await send("PATCH", `/faculty/classrooms/${encodeURIComponent(classroomId)}/doubts/${encodeURIComponent(form.dataset.doubtReplyForm)}`, { response: String(data.get("response") || "").trim(), status: String(data.get("status") || "answered") });
+              toast("Faculty response saved.");
+              await loadFacultyDoubts();
+            } catch (error) { toast(error.message || "Could not save this response."); button.disabled = false; }
+          };
+        });
+      } catch (error) { doubtsTarget.innerHTML = `<p class="classroom-error">${esc(error.message || "Could not load classroom questions.")}</p>`; }
+    };
+    await loadFacultyDoubts();
+
+    const interventionsTarget = $("#classroom-interventions");
+    const loadInterventions = async () => {
+      if (!interventionsTarget) return;
+      try {
+        const data = await api(`/faculty/classrooms/${encodeURIComponent(classroomId)}/interventions`);
+        const items = data.interventions || [];
+        const statusOptions = (value) => ["open", "in_progress", "resolved", "dismissed"].map((status) => `<option value="${status}" ${value === status ? "selected" : ""}>${status.replaceAll("_", " ")}</option>`).join("");
+        interventionsTarget.innerHTML = items.length ? `<p class="classroom-phase5-footnote">${esc(data.notice || "Review each suggestion before taking action.")}</p><div class="classroom-phase5-list">${items.map((item, index) => `<article class="classroom-intervention-card"><div class="classroom-phase5-card-head"><div><strong>${esc(item.student_name)}</strong><small>${esc(item.student_email || "")} · ${esc(item.reason_code.replaceAll("_", " "))}</small></div><span class="classroom-phase5-severity ${esc(item.severity)}">${esc(item.severity)} priority</span></div><p>${esc(item.summary)}</p>${item.recommended_actions?.length ? `<ul>${item.recommended_actions.map((action) => `<li>${esc(action)}</li>`).join("")}</ul>` : ""}<form class="classroom-intervention-form" data-intervention-index="${index}"><label>Follow-up status<select name="status">${statusOptions(item.status)}</select></label><label>Faculty note<textarea name="faculty_note" rows="2" maxlength="2000">${esc(item.faculty_note || "")}</textarea></label><button class="btn btn-sm" type="submit">Save follow-up</button></form></article>`).join("")}</div>` : `<div class="classroom-empty"><strong>No intervention suggestions right now</strong><p>Suggestions appear when enough quiz or recorded classroom activity data is available.</p></div>`;
+        interventionsTarget.querySelectorAll("[data-intervention-index]").forEach((form) => {
+          form.onsubmit = async (event) => {
+            event.preventDefault();
+            const item = items[Number(form.dataset.interventionIndex)];
+            if (!item) return;
+            const data = new FormData(form);
+            const button = form.querySelector('button[type="submit"]');
+            button.disabled = true;
+            try {
+              await send("PATCH", `/faculty/classrooms/${encodeURIComponent(classroomId)}/interventions/${item.student_user_id}/${encodeURIComponent(item.reason_code)}`, { status: String(data.get("status") || "open"), faculty_note: String(data.get("faculty_note") || "").trim() });
+              toast("Intervention follow-up saved.");
+              await loadInterventions();
+            } catch (error) { toast(error.message || "Could not save intervention follow-up."); button.disabled = false; }
+          };
+        });
+      } catch (error) { interventionsTarget.innerHTML = `<p class="classroom-error">${esc(error.message || "Could not load intervention suggestions.")}</p>`; }
+    };
+    await loadInterventions();
+    $("#classroom-refresh-interventions")?.addEventListener("click", loadInterventions);
+
+    if (resourceForm) resourceForm.onsubmit = async (event) => {
+      event.preventDefault();
+      const submit = resourceForm.querySelector('button[type="submit"]');
+      const lectureId = String(new FormData(resourceForm).get("lecture_id") || "");
+      if (!lectureId) return;
+      submit.disabled = true;
+      try {
+        await post(`/faculty/classrooms/${encodeURIComponent(classroomId)}/resources`, { lecture_id: lectureId });
+        toast("Lecture shared with this classroom.");
+        await viewFacultyClassroomDetail(classroomId);
+      } catch (error) {
+        toast(error.message || "Could not share this lecture.");
+        submit.disabled = false;
+      }
+    };
+    $("#view").querySelectorAll("[data-unshare-resource]").forEach((button) => {
+      button.onclick = async () => {
+        if (!confirm("Remove this learning material from the classroom? Students will lose access through this classroom.")) return;
+        button.disabled = true;
+        try {
+          await api(`/faculty/classrooms/${encodeURIComponent(classroomId)}/resources/${encodeURIComponent(button.dataset.unshareResource)}`, { method: "DELETE" });
+          toast("Learning material removed from classroom.");
+          await viewFacultyClassroomDetail(classroomId);
+        } catch (error) {
+          toast(error.message);
+          button.disabled = false;
+        }
+      };
+    });
+
+    const announcementForm = $("#classroom-announcement-form");
+    if (announcementForm) announcementForm.onsubmit = async (event) => {
+      event.preventDefault();
+      const submit = announcementForm.querySelector('button[type="submit"]');
+      const formData = new FormData(announcementForm);
+      submit.disabled = true;
+      try {
+        await post(`/faculty/classrooms/${encodeURIComponent(classroomId)}/announcements`, {
+          title: String(formData.get("title") || "").trim(),
+          body: String(formData.get("body") || "").trim(),
+          is_pinned: formData.has("is_pinned"),
+        });
+        toast("Announcement published.");
+        await viewFacultyClassroomDetail(classroomId);
+      } catch (error) {
+        toast(error.message || "Could not publish announcement.");
+        submit.disabled = false;
+      }
+    };
+    $("#view").querySelectorAll("[data-edit-announcement]").forEach((button) => {
+      button.onclick = async () => {
+        const item = (classroom.announcements || []).find((entry) => entry.id === button.dataset.editAnnouncement);
+        if (!item) return;
+        const title = prompt("Edit announcement title", item.title);
+        if (title === null) return;
+        const body = prompt("Edit announcement message", item.body);
+        if (body === null) return;
+        const isPinned = confirm("Keep this announcement pinned? Choose Cancel for not pinned.");
+        button.disabled = true;
+        try {
+          await send("PATCH", `/faculty/classrooms/${encodeURIComponent(classroomId)}/announcements/${encodeURIComponent(item.id)}`, {
+            title: title.trim(), body: body.trim(), is_pinned: isPinned,
+          });
+          toast("Announcement updated.");
+          await viewFacultyClassroomDetail(classroomId);
+        } catch (error) {
+          toast(error.message);
+          button.disabled = false;
+        }
+      };
+    });
+    $("#view").querySelectorAll("[data-delete-announcement]").forEach((button) => {
+      button.onclick = async () => {
+        if (!confirm("Delete this classroom announcement?")) return;
+        button.disabled = true;
+        try {
+          await api(`/faculty/classrooms/${encodeURIComponent(classroomId)}/announcements/${encodeURIComponent(button.dataset.deleteAnnouncement)}`, { method: "DELETE" });
+          toast("Announcement deleted.");
+          await viewFacultyClassroomDetail(classroomId);
+        } catch (error) {
+          toast(error.message);
+          button.disabled = false;
+        }
+      };
+    });
+
+    $("#view").querySelector("[data-copy-classroom-code]")?.addEventListener("click", (event) => {
+      copyText(event.currentTarget.dataset.copyClassroomCode, "Invitation code copied");
+    });
+    $("#view").querySelectorAll("[data-revoke-invite]").forEach((button) => {
+      button.onclick = async () => {
+        if (!confirm("Revoke this invitation code? Students will no longer be able to use it.")) return;
+        button.disabled = true;
+        try {
+          await api(`/faculty/classrooms/${encodeURIComponent(classroomId)}/invites/${encodeURIComponent(button.dataset.revokeInvite)}`, { method: "DELETE" });
+          toast("Invitation code revoked.");
+          await viewFacultyClassroomDetail(classroomId);
+        } catch (error) {
+          toast(error.message);
+          button.disabled = false;
+        }
+      };
+    });
+    $("#view").querySelectorAll("[data-remove-student]").forEach((button) => {
+      button.onclick = async () => {
+        if (!confirm("Remove this student from the classroom?")) return;
+        button.disabled = true;
+        try {
+          await api(`/faculty/classrooms/${encodeURIComponent(classroomId)}/students/${button.dataset.removeStudent}`, { method: "DELETE" });
+          toast("Student removed from classroom.");
+          await viewFacultyClassroomDetail(classroomId);
+        } catch (error) {
+          toast(error.message);
+          button.disabled = false;
+        }
+      };
+    });
+  } catch (error) {
+    if (startedAt !== routeSeq) return;
+    $("#view").innerHTML = `<section class="classrooms-page"><a class="classroom-back-link" href="#/classrooms">${ico("arrow-left")} All classrooms</a><p class="classroom-error" role="alert">${esc(error.message)}</p></section>`;
+  }
+}
+
+async function viewStudentClassrooms() {
+  const startedAt = routeSeq;
+  updateShell();
+  $("#view").innerHTML = `
+    <section class="classrooms-page">
+      <header class="page-head"><div><div class="eyebrow">STUDENT WORKSPACE</div><h1>My Classrooms</h1><p>Join a faculty classroom to connect with its shared learning space.</p></div></header>
+      <section class="classroom-create-panel classroom-join-panel"><div class="classroom-section-heading"><div><h2>Join a classroom</h2><p>Enter the invitation code provided by your faculty member.</p></div></div>
+        <form id="classroom-join-form" class="classroom-join-form"><label>Invitation code<input name="code" maxlength="32" required autocomplete="off" placeholder="CSD-ABCDE-FGHIJ"></label><button type="submit" class="btn">Join classroom</button></form><p id="classroom-join-status" class="classroom-form-status" role="status"></p>
+      </section>
+      <section class="classroom-list-section"><div class="classroom-section-heading"><div><h2>Your enrolled classrooms</h2><p>These classrooms are linked to your student account.</p></div></div><div id="student-classroom-list"><p class="empty">Loading classrooms...</p></div></section>
+    </section>`;
+
+  $("#classroom-join-form").onsubmit = async (event) => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const submit = form.querySelector('button[type="submit"]');
+    const status = $("#classroom-join-status");
+    submit.disabled = true;
+    status.textContent = "Joining...";
+    try {
+      const result = await post("/classrooms/join", { code: String(new FormData(form).get("code") || "").trim() });
+      status.textContent = result.already_member ? `You are already enrolled in ${result.classroom_name}.` : `You joined ${result.classroom_name}.`;
+      toast(result.already_member ? "Already enrolled." : "Classroom joined.");
+      form.reset();
+      await viewStudentClassrooms();
+      const nextStatus = $("#classroom-join-status");
+      if (nextStatus) nextStatus.textContent = status.textContent;
+    } catch (error) {
+      status.textContent = error.message || "Could not join classroom.";
+    } finally {
+      submit.disabled = false;
+    }
+  };
+
+  try {
+    const classrooms = await api("/classrooms");
+    if (startedAt !== routeSeq) return;
+    const target = $("#student-classroom-list");
+    if (!classrooms.length) {
+      target.innerHTML = `<div class="classroom-empty"><div class="classroom-empty-icon">${ico("users")}</div><strong>You haven't joined a classroom</strong><p>Ask your faculty member for an invitation code to get started.</p></div>`;
+      return;
+    }
+    target.innerHTML = `<div class="classroom-card-grid">${classrooms.map((item) => `
+      <article class="classroom-card student-classroom-card"><div class="classroom-card-top"><span class="classroom-card-icon">${ico("book-open")}</span><span class="classroom-status">Enrolled</span></div><h3>${esc(item.name)}</h3><p class="classroom-subject">${esc(item.subject)}</p><div class="classroom-meta">${[item.department, item.semester, item.academic_year].filter(Boolean).map((value) => `<span>${esc(value)}</span>`).join("")}</div><div class="classroom-faculty-label">Faculty: <strong>${esc(item.faculty_name)}</strong></div><small class="classroom-joined-date">Joined ${esc(fmt(item.joined_at))}</small><a class="btn btn-sm" href="#/classrooms/${encodeURIComponent(item.id)}">Open classroom ${ico("arrow-right")}</a></article>`).join("")}</div>`;
+  } catch (error) {
+    if (startedAt !== routeSeq) return;
+    $("#student-classroom-list").innerHTML = `<p class="classroom-error" role="alert">${esc(error.message)}</p>`;
+  }
+}
+
+async function viewStudentClassroomDetail(classroomId) {
+  const startedAt = routeSeq;
+  updateShell();
+  $("#view").innerHTML = `<section class="classrooms-page"><a class="classroom-back-link" href="#/classrooms">${ico("arrow-left")} My classrooms</a><p class="empty">Loading classroom resources...</p></section>`;
+  try {
+    const classroom = await api(`/classrooms/${encodeURIComponent(classroomId)}`);
+    if (startedAt !== routeSeq) return;
+    const resources = classroom.resources || [];
+    const announcements = classroom.announcements || [];
+    const resourceRows = resources.length ? resources.map((resource) => `
+      <article class="classroom-resource-card"><div class="classroom-resource-card-icon">${ico("file-text")}</div><div class="classroom-resource-card-copy"><strong>${esc(resource.lecture_title)}</strong><small>${esc(resource.content_type || "lecture")} · ${Number(resource.num_chunks) || 0} indexed chunks · Shared ${esc(fmt(resource.shared_at))}</small></div><a class="btn btn-sm" href="#/workspace/${encodeURIComponent(resource.lecture_id)}">Open study space ${ico("arrow-right")}</a></article>`).join("") : `<div class="classroom-empty"><strong>No shared learning materials yet</strong><p>Your faculty member has not shared any lectures with this classroom.</p></div>`;
+    const announcementRows = announcements.length ? announcements.map((item) => `
+      <article class="classroom-student-announcement ${item.is_pinned ? "is-pinned" : ""}"><div class="classroom-announcement-top"><strong>${esc(item.title)}</strong><span>${item.is_pinned ? "Pinned · " : ""}${esc(fmt(item.created_at))}</span></div><p>${esc(item.body)}</p><small>Posted by ${esc(item.faculty_name || classroom.faculty_name || "Faculty")}</small></article>`).join("") : `<div class="classroom-empty"><strong>No announcements yet</strong><p>New classroom updates from your faculty member will appear here.</p></div>`;
+    $("#view").innerHTML = `
+      <section class="classrooms-page">
+        <a class="classroom-back-link" href="#/classrooms">${ico("arrow-left")} My classrooms</a>
+        <header class="classroom-detail-head"><div><div class="eyebrow">CLASSROOM LEARNING SPACE</div><h1>${esc(classroom.name)}</h1><p>${esc(classroom.subject)}${classroom.department ? ` · ${esc(classroom.department)}` : ""}</p><div class="classroom-meta">${[classroom.semester, classroom.academic_year].filter(Boolean).map((value) => `<span>${esc(value)}</span>`).join("")}</div><div class="classroom-faculty-label">Faculty: <strong>${esc(classroom.faculty_name || "Faculty")}</strong></div></div><div class="classroom-detail-count"><strong>${resources.length}</strong><span>Shared resources</span></div></header>
+        <aside class="classroom-activity-notice" role="note"><strong>Classroom learning activity and questions</strong><p>For shared classroom lectures, your faculty can see when you open the lecture, access Summary or Detailed Notes, generate a quiz, and submit quiz scores. These records also appear in classroom analytics and your individual progress report for the faculty member who owns this classroom. Questions you post in Classroom doubts, including your name and any faculty response, are visible to faculty and currently enrolled classmates. AI topic labels may be generated from quiz questions to group results; saved correctness and scores are not changed. These records describe recorded actions and submitted quizzes, not time spent, attendance, or proof of completion. Private uploads and Chat conversation text are not included in faculty reporting. Your Chat questions and answers are saved privately to your account and are not visible to faculty or classmates.</p></aside>
+        <section class="classroom-panel classroom-student-content-panel"><div class="classroom-section-heading"><div><h2>Shared learning materials</h2><p>Open any resource to use the existing Summary, Detailed Notes, Chat and Quiz tools.</p></div></div><div class="classroom-student-resource-list">${resourceRows}</div></section>
+        <section class="classroom-panel classroom-student-content-panel"><div class="classroom-section-heading"><div><h2>Announcements</h2><p>Updates and information published by your faculty member.</p></div></div><div class="classroom-student-announcement-list">${announcementRows}</div></section>
+        <section class="classroom-panel classroom-student-content-panel classroom-phase5-panel"><div class="classroom-section-heading"><div><h2>Classroom doubts and questions</h2><p>Ask a question about a shared lecture. Your question and the faculty response are visible to enrolled classmates.</p></div></div>
+          <form id="student-classroom-doubt-form" class="classroom-form classroom-student-doubt-form"><label>Question title<input name="title" maxlength="160" required placeholder="e.g. Difference between BFS and DFS"></label><label>Related shared lecture<select name="lecture_id"><option value="">General classroom question</option>${resources.map((resource) => `<option value="${esc(resource.lecture_id)}">${esc(resource.lecture_title)}</option>`).join("")}</select></label><label class="classroom-full-row">Describe your doubt<textarea name="body" rows="4" maxlength="5000" required placeholder="Explain what you are finding difficult..."></textarea></label><button type="submit" class="btn">${ico("message-circle")} Submit question</button></form>
+          <div id="student-classroom-doubts"><p class="empty">Loading classroom questions...</p></div>
+        </section>
+      </section>`;
+
+    const studentDoubtsTarget = $("#student-classroom-doubts");
+    const loadStudentDoubts = async () => {
+      if (!studentDoubtsTarget) return;
+      try {
+        const data = await api(`/classrooms/${encodeURIComponent(classroomId)}/doubts`);
+        const doubts = data.doubts || [];
+        studentDoubtsTarget.innerHTML = doubts.length ? `<div class="classroom-phase5-list">${doubts.map((item) => `<article class="classroom-doubt-card"><div class="classroom-phase5-card-head"><div><strong>${esc(item.title)}</strong><small>Asked by ${esc(item.student_name || "Student")} · ${esc(fmt(item.created_at))}</small></div><span class="classroom-status">${esc(item.status)}</span></div><p>${esc(item.body)}</p>${item.faculty_response ? `<div class="classroom-doubt-response"><strong>Faculty response${item.faculty_name ? ` · ${esc(item.faculty_name)}` : ""}</strong><p>${esc(item.faculty_response)}</p></div>` : `<p class="classroom-phase5-footnote">Waiting for a faculty response.</p>`}</article>`).join("")}</div>` : `<div class="classroom-empty"><strong>No questions have been posted yet</strong><p>Be the first to ask a classroom question.</p></div>`;
+      } catch (error) { studentDoubtsTarget.innerHTML = `<p class="classroom-error">${esc(error.message || "Could not load classroom questions.")}</p>`; }
+    };
+    const studentDoubtForm = $("#student-classroom-doubt-form");
+    studentDoubtForm?.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const form = event.currentTarget;
+      const data = new FormData(form);
+      const button = form.querySelector('button[type="submit"]');
+      button.disabled = true;
+      try {
+        await post(`/classrooms/${encodeURIComponent(classroomId)}/doubts`, {
+          title: String(data.get("title") || "").trim(),
+          body: String(data.get("body") || "").trim(),
+          lecture_id: String(data.get("lecture_id") || "") || null,
+        });
+        toast("Your classroom question was submitted.");
+        form.reset();
+        await loadStudentDoubts();
+      } catch (error) { toast(error.message || "Could not submit your question."); }
+      finally { button.disabled = false; }
+    });
+    await loadStudentDoubts();
+  } catch (error) {
+    if (startedAt !== routeSeq) return;
+    $("#view").innerHTML = `<section class="classrooms-page"><a class="classroom-back-link" href="#/classrooms">${ico("arrow-left")} My classrooms</a><p class="classroom-error" role="alert">${esc(error.message || "Could not load this classroom.")}</p></section>`;
+  }
+}
+
 function viewSettings() {
   const selected = (key, value) => appSettings[key] === value ? "selected" : "";
   const checked = (key) => appSettings[key] ? "checked" : "";
@@ -957,7 +1662,11 @@ function viewSettings() {
         <section class="settings-card" aria-labelledby="settings-account-title">
           <header class="settings-card-head"><span class="settings-icon">${ico("shield-check")}</span><div><h2 id="settings-account-title">Account & privacy</h2><p>Review your signed-in account and important data information.</p></div></header>
           <div class="settings-rows">
-            <div class="settings-row"><div class="settings-row-copy"><strong>Display name</strong><small>${esc(displayName)}</small></div><span class="settings-readonly">${ico("user-round")}</span></div>
+            <form class="settings-display-name-form" id="display-name-form">
+              <div class="settings-row-copy"><label for="display-name-input"><strong>Display name</strong></label><small>Change the name shown across your account, classrooms and reports.</small></div>
+              <div class="settings-display-name-controls"><input id="display-name-input" name="display_name" type="text" value="${esc(displayName)}" minlength="1" maxlength="100" autocomplete="name" required aria-describedby="display-name-help"><button type="submit" class="btn btn-sm" id="save-display-name">Save name</button></div>
+              <small class="settings-display-name-help" id="display-name-help">Use 1–100 characters. Extra spaces at the beginning or end are removed.</small>
+            </form>
             <div class="settings-row"><div class="settings-row-copy"><strong>Email address</strong><small>${esc(email)}</small></div><span class="settings-readonly">${ico("mail")}</span></div>
             <div class="settings-row"><div class="settings-row-copy"><strong>Account role</strong><small>${esc(roleLabel)}</small></div><span class="settings-role">${esc(roleLabel)}</span></div>
             <div class="settings-links"><a href="#/privacy">Privacy policy ${ico("arrow-up-right")}</a><a href="#/terms">Terms and conditions ${ico("arrow-up-right")}</a>${role === "admin" ? '<a href="#/admin">Administration ' + ico("arrow-up-right") + '</a>' : ""}</div>
@@ -969,6 +1678,34 @@ function viewSettings() {
 
   const status = $("#settings-save-status");
   const setStatus = (message = "Saved in this browser") => { if (status) status.textContent = message; };
+  const displayNameForm = $("#display-name-form");
+  displayNameForm?.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const input = $("#display-name-input");
+    const button = $("#save-display-name");
+    const display_name = String(input?.value || "").trim();
+    if (!display_name || display_name.length > 100) {
+      input?.setCustomValidity("Enter a display name containing 1 to 100 characters.");
+      input?.reportValidity();
+      return;
+    }
+    input?.setCustomValidity("");
+    if (button) button.disabled = true;
+    setStatus("Updating your display name…");
+    try {
+      const result = await send("PATCH", "/auth/profile", { display_name });
+      currentUser = result.user;
+      updateShell();
+      if (input) input.value = currentUser.display_name;
+      setStatus("Display name updated successfully.");
+      toast("Display name updated");
+    } catch (error) {
+      setStatus(error.message || "Could not update your display name.");
+      toast(error.message || "Could not update your display name.");
+    } finally {
+      if (button) button.disabled = false;
+    }
+  });
   document.querySelectorAll("[data-setting]").forEach((control) => {
     control.addEventListener("change", () => {
       const key = control.dataset.setting;
@@ -1009,31 +1746,31 @@ function viewLegalPage(page) {
   const title = isPrivacy ? "Privacy policy" : "Terms and conditions";
   const intro = isPrivacy
     ? "This policy explains how Campus Study Desk handles information when you upload lecture material or use its study tools. The deployed operator must confirm the details below before making the service public."
-    : "These terms cover your use of Campus Study Desk, including lecture uploads, generated notes, question answering, quizzes, and evaluation tools. The deployed operator must confirm the details below before making the service public.";
+    : "These terms cover your use of Campus Study Desk, including student study tools, faculty classroom management, classroom questions, AI-generated study and assessment drafts, progress analytics, and evaluation tools. The deployed operator must confirm the details below before making the service public.";
   const privacySections = `
-    <section><h2>1. Information the service processes</h2><p>The application can process account details, farm names and manually entered farm readings, audio and video recordings, documents, lecture titles, extracted transcripts, text passages created for search, questions you submit, and generated study materials. Operational logs may also contain request details needed to run and troubleshoot the service.</p></section>
-    <section><h2>2. How information is used</h2><p>Material is used to transcribe recordings, build searchable lecture indexes, answer questions, prepare summaries and detailed notes, generate quizzes, and evaluate answers. It may also be used to maintain service security and diagnose failures.</p></section>
+    <section><h2>1. Information the service processes</h2><p>The application can process account details, classroom names and subject details, classroom membership records, invitation-code usage metadata, classroom resource-sharing records, classroom announcements, student classroom learning activity events (shared lecture opens, Summary and Detailed Notes access, quiz generation and submitted quiz scores), server-graded quiz attempt records, faculty classroom performance aggregates and CSV progress reports derived from those activity and quiz records, student classroom doubt posts and faculty responses, faculty-only AI-generated question-paper drafts based on shared faculty lecture material, AI-assigned topic labels derived from quiz questions, and faculty intervention follow-up statuses and notes, per-user saved Summary and Detailed Notes versions, private Chat conversation sessions and turns, generated quiz sessions and prior quiz attempts, farm names and manually entered farm readings, audio and video recordings, documents, lecture titles, extracted transcripts, text passages created for search, questions you submit, and generated study materials. Faculty who own a classroom can view the names, email addresses, and enrollment dates of students enrolled in that classroom. Faculty can share their own processed lectures with enrolled classroom members; those members can use the shared lecture's study tools while access remains active. Operational logs may also contain request details needed to run and troubleshoot the service.</p></section>
+    <section><h2>2. How information is used</h2><p>Material is used to transcribe recordings, build searchable lecture indexes, answer questions, prepare summaries and detailed notes, generate quizzes, and evaluate answers. Classroom details and membership records are used to connect students with faculty-created classrooms and to let faculty manage their own class rosters. Faculty can share an existing processed lecture with a classroom, and can publish announcements visible to enrolled students. Faculty who own a classroom can view analytics and progress reports for currently enrolled students, derived from the classroom activity events and server-graded quiz attempts already described here; these reports do not include private uploads or Chat conversation text. Students may post classroom questions linked to shared lectures; these posts and faculty responses are visible to the classroom faculty member and currently enrolled classmates. Faculty may generate question-paper drafts from their own lecture material shared with the classroom; drafts and answer guides are faculty-only. AI topic classification groups quiz questions for reporting and does not change the saved, server-graded correctness results. Faculty intervention suggestions are review prompts based on recorded quiz results and shared-classroom activity; they are not diagnoses or attendance evidence. A student can use shared lecture study tools while they remain enrolled and the resource remains shared. Invitation codes are stored as hashes and are used to validate enrollment. Information is also used to maintain service security and diagnose failures.</p></section>
     <section><h2>3. External service providers</h2><p>Audio transcription and Hindi-to-English speech translation run locally within the application server using faster-whisper; recording audio is not sent to Sarvam AI by this application. Text prompts and evaluation content may be sent to Google Gemini or Groq when those model-powered features are used. Review the current terms and privacy notices of enabled model providers before deployment and update this section if the configuration changes.</p></section>
     <section><h2>4. Storage and retention</h2><p>Lecture files, transcripts, indexes, and generated material may be stored in the application's configured server storage. This code package does not define a complete automatic retention or deletion schedule. The operator must state how long each data type is kept, how a user can request deletion, and how backups are handled before public release.</p></section>
-    <section><h2>5. Browser storage</h2><p>The frontend uses browser local storage for interface preferences and limited navigation state, such as the chosen colour theme and recently selected lecture. The API uses an HttpOnly, SameSite session cookie and a CSRF token for signed-in sessions. Account and farm records are stored in the configured server database. The operator should confirm and document the exact cookie and storage practices of the production hosting setup. The supplied frontend does not include an advertising tracker. Hosting, reverse proxies, or third-party services may apply their own logging or storage, which must be documented for the deployed service.</p></section>
+    <section><h2>5. Browser storage</h2><p>The frontend uses browser local storage for interface preferences and limited navigation state, such as the chosen colour theme and recently selected lecture. Classroom doubt posts and faculty responses, faculty question-paper drafts, AI topic labels derived from submitted quiz questions, faculty intervention follow-up status/notes, saved Summary and Detailed Notes versions, private Chat conversations, saved quiz sessions, and quiz attempts are stored in the configured database. Saved study materials and Chat conversations are available only to the account owner through authenticated, user-scoped API routes; Chat content is not shown to faculty or classmates. Classroom doubt posts are visible to the faculty member and currently enrolled classmates. The API uses an HttpOnly, SameSite session cookie and a CSRF token for signed-in sessions. Account, classroom, membership, invitation metadata, and farm records are stored in the configured server database. The operator should confirm and document the exact cookie and storage practices of the production hosting setup. The supplied frontend does not include an advertising tracker. Hosting, reverse proxies, or third-party services may apply their own logging or storage, which must be documented for the deployed service.</p></section>
     <section><h2>6. Your choices</h2><p>Do not upload material unless you have the right to use it for this purpose. Avoid including passwords, payment details, or unrelated sensitive personal information. To request access to or deletion of information, contact the operator using the contact details published on the deployed service.</p></section>
     <section><h2>7. Security</h2><p>The operator should restrict access to uploaded material, protect API credentials, configure transport security, maintain dependencies, and define a response process for incidents. No website or storage system can be guaranteed completely secure.</p></section>
     <section><h2>8. Changes to this policy</h2><p>This policy should be updated when data practices, service providers, hosting, or retention rules change. The operator must publish a working contact address and the date of the latest substantive revision.</p></section>`;
   const termsSections = `
-    <section><h2>1. Purpose of the service</h2><p>Campus Study Desk provides student lecture tools, administrator account controls, and a farmer workspace for manually managing farm records and readings. Farm records in this release are not live sensor feeds.</p></section>
+    <section><h2>1. Purpose of the service</h2><p>Campus Study Desk provides student lecture tools, faculty classroom creation and roster management, student classroom enrollment, classroom resource sharing and announcements, faculty classroom activity analytics and student progress reports, classroom doubt Q&A, faculty-only lecture-grounded question-paper drafts, AI-assisted quiz-topic classification, faculty intervention review suggestions, administrator account controls, and a farmer workspace for manually managing farm records and readings. Faculty may share their own processed lectures with enrolled students. Farm records in this release are not live sensor feeds.</p></section>
     <section><h2>2. Your material and permissions</h2><p>You remain responsible for the content you upload and for having the rights or permissions needed to process it. Do not upload material unlawfully, infringe another person's rights, or submit content you are not authorized to share with the service's configured providers.</p></section>
-    <section><h2>3. Generated content and accuracy</h2><p>Transcripts, answers, summaries, quizzes, and evaluation results may contain omissions or errors. Check important claims against the original lecture and linked source passages. The service is a study aid, not a substitute for your course instructions, an instructor's judgment, or professional advice.</p></section>
-    <section><h2>4. Acceptable use</h2><p>Do not attempt to disrupt the service, bypass access controls, upload malicious files, misuse other people's material, or use the service to violate applicable law. The operator may limit access to protect the service or respond to misuse, subject to applicable law.</p></section>
+    <section><h2>3. Generated content and accuracy</h2><p>Transcripts, answers, summaries, quizzes, and evaluation results may contain omissions or errors. Check important claims against the original lecture and linked source passages. Saved Summary and Detailed Notes versions, Chat conversations, generated quizzes, and quiz attempts are kept in the configured database and are available to the account owner as study history. Chat conversation text is not included in faculty classroom analytics or progress reports. The service is a study aid, not a substitute for your course instructions, an instructor's judgment, or professional advice.</p></section>
+    <section><h2>4. Acceptable use</h2><p>Do not attempt to disrupt the service, bypass access controls, upload malicious files, misuse other people's material, or use the service to violate applicable law. Treat classroom invitation codes as private enrollment credentials and share them only with intended students. Faculty may manage only classrooms created by their own account and may share only lectures they own. Shared lecture access is limited to enrolled classroom members and ends when the resource is unshared or the student's membership ends. Classroom doubt posts are visible to the classroom faculty member and currently enrolled classmates; students should not include passwords or unrelated sensitive information. Question-paper drafts and answer guides are faculty-only and must be reviewed by faculty for accuracy and suitability before use. Intervention suggestions are review prompts, not diagnoses or attendance determinations. The operator may limit access to protect the service or respond to misuse, subject to applicable law.</p></section>
     <section><h2>5. Third-party services</h2><p>Some functions depend on external transcription or model providers. Their availability, processing, and terms may affect the service. The operator should identify the providers used in the deployed instance and link to their current notices in the privacy policy.</p></section>
     <section><h2>6. Availability and changes</h2><p>Features may be changed, interrupted, or unavailable because of maintenance, provider limits, network issues, or technical failures. The operator should not promise uninterrupted availability unless it can support that commitment.</p></section>
     <section><h2>7. Disclaimers and applicable law</h2><p>To the extent permitted by applicable law, the service is provided without a guarantee that every output will be accurate, complete, or available at all times. The operator must identify the contracting entity, applicable jurisdiction, and any legally required consumer notices before launch. Nothing in these terms removes rights that cannot lawfully be excluded.</p></section>
     <section><h2>8. Updates and contact</h2><p>These terms should be revised when the service or its legal requirements change. The operator must publish a valid contact address and the date of the latest substantive revision.</p></section>`;
 
   const sections = isPrivacy ? privacySections : termsSections;
-  const notice = `<aside class="legal-review-notice" role="note"><strong>Required before public launch</strong><p>Add the real operator or business name, a monitored contact email, the applicable jurisdiction, and confirmed data-retention details. The application now provides student, farmer, and administrator accounts with role-based API checks. Test these controls in the deployed environment and use shared durable storage before exposing real student or farm records publicly. Review this page against the live hosting and API configuration. These details are not inferred or invented in this project.</p></aside>`;
+  const notice = `<aside class="legal-review-notice" role="note"><strong>Required before public launch</strong><p>Add the real operator or business name, a monitored contact email, the applicable jurisdiction, and confirmed data-retention details. The application provides student, faculty, legacy farmer, and administrator accounts with role-based API checks. Faculty classroom rosters, invitation-code access, learning activity, quiz-attempt records, classroom analytics, and progress-report exports are restricted to the classroom owner. Student activity tracking covers only shared classroom lectures and does not include private uploads or Chat conversation text. Saved study materials and Chat histories are private to the account owner and are excluded from faculty reporting. Classroom doubt posts are visible to currently enrolled classmates; question-paper drafts are faculty-only. Test these controls in the deployed environment and use shared durable storage before exposing real student or farm records publicly. Review this page against the live hosting and API configuration. These details are not inferred or invented in this project.</p></aside>`;
   $("#view").innerHTML = `
     <article class="legal-page">
-      <header class="legal-page-header"><p class="eyebrow">CAMPUS STUDY DESK</p><h1>${title}</h1><p class="legal-updated">Last reviewed: 20 October 2026</p><p class="legal-intro">${intro}</p></header>
+      <header class="legal-page-header"><p class="eyebrow">CAMPUS STUDY DESK</p><h1>${title}</h1><p class="legal-updated">Last reviewed: 10 December 2026</p><p class="legal-intro">${intro}</p></header>
       ${notice}
       <div class="legal-content">${sections}</div>
       <p class="legal-back"><a href="#/dashboard">Back to portal</a></p>
@@ -1042,7 +1779,8 @@ function viewLegalPage(page) {
 
 function renderInfo() {
   const lec = lectures.find((l) => l.id === current);
-  const totalChunks = lectures.reduce((sum, l) => sum + (Number(l.num_chunks) || 0), 0);
+  const personal = personalLectures();
+  const totalChunks = personal.reduce((sum, l) => sum + (Number(l.num_chunks) || 0), 0);
   const date = new Date().toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" });
   $("#info").innerHTML = `
     <div class="info-head"><h2>Your study space</h2><span class="info-date">${esc(date)}</span></div>
@@ -1074,7 +1812,7 @@ function renderInfo() {
     </section>
     <section class="info-card">
       <div class="info-label">Your lecture library</div>
-      <div class="library-health"><div><strong>${lectures.length}</strong><div><span>saved lecture${lectures.length === 1 ? "" : "s"}</span></div></div><div style="text-align:right"><strong>${totalChunks}</strong><div><span>indexed chunks</span></div></div></div>
+      <div class="library-health"><div><strong>${personal.length}</strong><div><span>saved lecture${personal.length === 1 ? "" : "s"}</span></div></div><div style="text-align:right"><strong>${totalChunks}</strong><div><span>indexed chunks</span></div></div></div>
       <div class="server-status ${serverOnline ? "" : "offline"}" style="margin-top:13px"><span class="status-dot"></span><span>${serverOnline ? "Study library connected" : "Waiting for API connection"}</span></div>
     </section>`;
 }
@@ -1086,9 +1824,10 @@ function lectureList(items, manage = false) {
 
 // Dashboard + processing
 function viewDashboard() {
-  const ordered = [...lectures].sort((a, b) => new Date(b.created_at || 0) - new Date(a.created_at || 0));
+  const personal = personalLectures();
+  const ordered = [...personal].sort((a, b) => new Date(b.created_at || 0) - new Date(a.created_at || 0));
   const latest = ordered[0];
-  const totalChunks = lectures.reduce((sum, l) => sum + (Number(l.num_chunks) || 0), 0);
+  const totalChunks = personal.reduce((sum, l) => sum + (Number(l.num_chunks) || 0), 0);
   const today = new Date().toLocaleDateString(undefined, { weekday: "long", month: "long", day: "numeric" });
   const recent = ordered.slice(0, 3);
   const continueBlock = latest ? `
@@ -1448,7 +2187,7 @@ function viewLibrary() {
   const draw = () => {
     const q = $("#q").value.trim().toLocaleLowerCase();
     const sortBy = $("#sortLectures").value;
-    const filtered = lectures.filter((l) => String(l.title || "").toLocaleLowerCase().includes(q));
+    const filtered = personalLectures().filter((l) => String(l.title || "").toLocaleLowerCase().includes(q));
     const timestamp = (lecture) => {
       const parsed = Date.parse(lecture.created_at || "");
       return Number.isFinite(parsed) ? parsed : 0;
@@ -1498,7 +2237,7 @@ function viewLibrary() {
           await api("/lectures/" + encodeURIComponent(del), { method: "DELETE" });
           lectures = lectures.filter((lecture) => lecture.id !== del);
           store.remove(chatKey(del));
-          delete chats[del];
+          delete chats[chatStateKey(del)];
           if (current === del) {
             current = null;
             store.remove("lecture");
@@ -1526,6 +2265,7 @@ function viewWorkspace() {
     $("#view").innerHTML = `<div class="workspace-empty"><h1>Choose a lecture</h1><p>Open a lecture to start chatting.</p><a class="btn" href="#/lectures">Browse lectures ${ico("arrow-right")}</a></div>`;
     return;
   }
+  recordStudyActivity(current, "lecture_opened");
   const tabs = { Chat: tabChat, Summary: tabSummary, "Detailed Notes": tabDetailedNotes, Quiz: tabQuiz };
   if (currentUser?.role === "admin") tabs.Evaluation = tabEval;
   const tabIcons = { Chat: "message-circle", Summary: "file-text", "Detailed Notes": "book-open", Quiz: "clipboard-check", Evaluation: "file-check" };
@@ -1586,17 +2326,18 @@ function viewWorkspace() {
 // ---------------------------------------------------------------------------
 // Chat
 // ---------------------------------------------------------------------------
-const CHAT_STORE_LIMIT = 40;          // messages kept per lecture in the browser
-const chatKey = (id) => "chat:" + id;
+const CHAT_STORE_LIMIT = 40;          // recent messages kept as a local fallback
+const chatStateKey = (id) => `${currentUser?.id || "guest"}:${id}`;
+const chatKey = (id, sessionId) => `chat:${currentUser?.id || "guest"}:${id}:${sessionId}`;
 const streams = {};                   // lectureId -> { controller, answer } while an answer is streaming
 const chatViews = {};                 // lectureId -> currently mounted chat view
 const liveView = (id) => { const v = chatViews[id]; return v && v.box.isConnected ? v : null; };
 
-function loadChat(id) {
-  if (chats[id]) return chats[id];
+function loadChat(id, sessionId) {
   let list = [];
   try {
-    const parsed = JSON.parse(store.get(chatKey(id)) || "[]");
+    const raw = store.get(chatKey(id, sessionId)) || "[]";
+    const parsed = JSON.parse(raw);
     if (Array.isArray(parsed)) {
       list = parsed.filter((m) => m && (m.role === "you" || m.role === "ai")).map((m) => ({
         role: m.role,
@@ -1608,23 +2349,24 @@ function loadChat(id) {
       }));
     }
   } catch {}
-  // A page refresh mid-answer leaves a "streaming" message that can never finish.
   list.forEach((m) => {
     if (m.role === "ai" && m.status === "streaming") {
       if (m.text) m.status = "stopped";
       else { m.status = "error"; m.error = "This answer was interrupted. Try again."; }
     }
   });
-  return (chats[id] = list);
+  chats[chatStateKey(id)] = list;
+  return list;
 }
 
-function saveChat(id) {
-  const log = chats[id];
-  if (!log) return;
-  if (!log.length) { store.remove(chatKey(id)); return; }
+function saveChat(id, sessionId) {
+  const log = chats[chatStateKey(id)];
+  if (!log || !sessionId) return;
+  const key = chatKey(id, sessionId);
+  if (!log.length) { store.remove(key); return; }
   let tail = log.slice(-CHAT_STORE_LIMIT);
-  if (tail[0] && tail[0].role === "ai") tail = tail.slice(1); // never start mid-exchange
-  store.set(chatKey(id), JSON.stringify(tail.map(({ role, text, sources, error, status, question }) => ({ role, text, sources, error, status, question }))));
+  if (tail[0] && tail[0].role === "ai") tail = tail.slice(1);
+  store.set(key, JSON.stringify(tail.map(({ role, text, sources, error, status, question }) => ({ role, text, sources, error, status, question }))));
 }
 
 const plainText = (md) => String(md || "").replace(/```[\s\S]*?```/g, " code block ").replace(/[`*_#>|]/g, "").replace(/\s+/g, " ").trim();
@@ -1677,7 +2419,7 @@ const msgHtml = (m, index, log) => {
 };
 
 // Streams one answer into `answer`. Lives outside the tab so switching tabs doesn't cancel it.
-async function streamAnswer(lectureId, answer) {
+async function streamAnswer(lectureId, answer, sessionId) {
   const controller = new AbortController();
   streams[lectureId] = { controller, answer };
   answer.status = "streaming";
@@ -1697,6 +2439,7 @@ async function streamAnswer(lectureId, answer) {
     if (ev.type === "sources") { answer.sources = ev.data || []; liveView(lectureId)?.update(answer, { sources: true }); }
     else if (ev.type === "token") { answer.text += ev.data; paintText(); }
     else if (ev.type === "error") throw new Error(ev.data);
+    else if (ev.type === "history_warning") toast(ev.data || "Chat history could not be saved.");
     else if (ev.type === "done") sawDone = true;
   };
 
@@ -1705,7 +2448,7 @@ async function streamAnswer(lectureId, answer) {
       method: "POST",
       credentials: "include",
       headers: { "Content-Type": "application/json", "Accept": "application/x-ndjson", ...(csrfToken ? { "X-CSRF-Token": csrfToken } : {}) },
-      body: JSON.stringify({ question: answer.question, session_id: sid, response_language: appSettings.responseLanguage, response_style: appSettings.responseStyle, response_length: appSettings.responseLength }),
+      body: JSON.stringify({ question: answer.question, session_id: sessionId, turn_id: answer.turnId || (answer.turnId = makeSubmissionId()), response_language: appSettings.responseLanguage, response_style: appSettings.responseStyle, response_length: appSettings.responseLength }),
       signal: controller.signal
     });
     if (!response.ok) {
@@ -1736,7 +2479,7 @@ async function streamAnswer(lectureId, answer) {
   } finally {
     if (frame) cancelAnimationFrame(frame);
     if (streams[lectureId]?.controller === controller) delete streams[lectureId];
-    saveChat(lectureId);
+    saveChat(lectureId, sessionId);
     const view = liveView(lectureId);
     if (view) {
       view.update(answer, { text: true, sources: true, footer: true });
@@ -1748,13 +2491,15 @@ async function streamAnswer(lectureId, answer) {
 
 function tabChat(el) {
   const lectureId = current;
-  const log = loadChat(lectureId);
+  let sessionId = getChatSessionId(lectureId);
+  let log = loadChat(lectureId, sessionId);
   const lec = lectures.find((l) => l.id === lectureId);
   el.innerHTML = `
     <section class="chat-workspace">
       <header class="chat-workspace-header">
         <div class="chat-header-copy"><h2>${esc(lec.title)}</h2><p>Ask a question about this lecture.</p></div>
       </header>
+      <div id="chat-history-panel" class="chat-history-panel" hidden></div>
       <div id="log" class="log polished-chat-log" role="log" aria-live="off" aria-label="Conversation"></div>
       <div id="chatStatus" class="sr-only" role="status" aria-live="polite"></div>
       <form id="ask" class="ask polished-composer">
@@ -1762,7 +2507,7 @@ function tabChat(el) {
           <textarea id="q" rows="1" placeholder="Ask anything about this lecture…" autocomplete="off" maxlength="2000" aria-label="Your question"></textarea>
           <div class="composer-footer"><span>Lecture grounded</span><span class="question-counter" id="questionCounter" aria-live="off">0 / 2000</span><div class="composer-actions"><button type="button" class="ghost stop-message" id="stopAnswer" hidden>Stop</button><button class="btn send-message" id="sendQuestion" type="submit" aria-label="Send message">${ico("arrow-up-right")}</button></div></div>
         </div>
-        <button type="button" id="reset" class="new-chat-button">${ico("plus")} <span>New chat</span></button>
+        <div class="chat-session-actions"><button type="button" id="chat-history-button" class="ghost chat-history-button">${ico("clock")} History</button><button type="button" id="reset" class="new-chat-button">${ico("plus")} <span>New chat</span></button></div>
       </form>
       <p class="chat-disclaimer">Check important answers against your lecture.</p>
     </section>`;
@@ -1885,8 +2630,8 @@ function tabChat(el) {
       m.text = ""; m.sources = []; m.error = null; m.status = "streaming";
       view.replace(m);
       toBottom();
-      saveChat(lectureId);
-      streamAnswer(lectureId, m);
+      saveChat(lectureId, sessionId);
+      streamAnswer(lectureId, m, sessionId);
       return;
     }
     const prompt = event.target.closest("[data-prompt]");
@@ -1895,15 +2640,72 @@ function tabChat(el) {
 
   stopButton.onclick = () => { streams[lectureId]?.controller.abort(); };
 
-  el.querySelector("#reset").onclick = async () => {
+  el.querySelector("#reset").onclick = () => {
     streams[lectureId]?.controller.abort();
-    log.length = 0;
-    saveChat(lectureId);
+    saveChat(lectureId, sessionId);
+    sessionId = createChatSessionId();
+    store.set(chatSessionKey(lectureId), sessionId);
+    log = [];
+    chats[chatStateKey(lectureId)] = log;
     view.setBusy(false);
     drawAll();
-    try { await post(`/lectures/${lectureId}/chat/reset?session_id=${sid}`); } catch {}
+    const panel = el.querySelector("#chat-history-panel");
+    if (panel) panel.hidden = true;
     input.focus();
   };
+
+  const historyButton = el.querySelector("#chat-history-button");
+  const historyPanel = el.querySelector("#chat-history-panel");
+  const refreshChatHistory = async () => {
+    historyPanel.innerHTML = `<p class="sub">Loading saved conversations…</p>`;
+    try {
+      const data = await api(`/lectures/${encodeURIComponent(lectureId)}/chat-history`);
+      const items = data.conversations || [];
+      historyPanel.innerHTML = items.length ? `<div class="chat-history-list">${items.map((item) => `<button type="button" class="chat-history-item" data-chat-session="${esc(item.session_id)}"><strong>${esc(item.title || "Chat conversation")}</strong><span>${esc(fmt(item.updated_at))} · ${Number(item.message_count || 0)} messages</span></button>`).join("")}</div>` : `<p class="empty">No saved chats yet. Completed conversations will appear here.</p>`;
+    } catch (error) {
+      historyPanel.innerHTML = `<p class="err">${esc(error.message || "Could not load chat history.")}</p>`;
+    }
+  };
+  historyButton.onclick = async () => {
+    historyPanel.hidden = !historyPanel.hidden;
+    if (!historyPanel.hidden) await refreshChatHistory();
+  };
+  historyPanel.addEventListener("click", async (event) => {
+    const button = event.target.closest("[data-chat-session]");
+    if (!button) return;
+    if (streams[lectureId]) { toast("Stop the current response before switching chats."); return; }
+    const nextSessionId = button.dataset.chatSession;
+    try {
+      const data = await api(`/lectures/${encodeURIComponent(lectureId)}/chat-history/${encodeURIComponent(nextSessionId)}`);
+      sessionId = nextSessionId;
+      store.set(chatSessionKey(lectureId), sessionId);
+      const turns = data.turns || [];
+      log = turns.flatMap((turn) => [
+        { role: "you", text: String(turn.question || ""), status: "done" },
+        { role: "ai", text: String(turn.answer || ""), sources: Array.isArray(turn.sources) ? turn.sources : [], status: "done", question: String(turn.question || "") },
+      ]);
+      chats[chatStateKey(lectureId)] = log;
+      saveChat(lectureId, sessionId);
+      drawAll();
+      historyPanel.hidden = true;
+      input.focus();
+    } catch (error) { toast(error.message || "Could not open this chat."); }
+  });
+
+  // Restore completed server-side turns after reload or on another device.
+  (async () => {
+    try {
+      const data = await api(`/lectures/${encodeURIComponent(lectureId)}/chat-history/${encodeURIComponent(sessionId)}`);
+      if (!el.isConnected || getChatSessionId(lectureId) !== sessionId || !(data.turns || []).length) return;
+      log = (data.turns || []).flatMap((turn) => [
+        { role: "you", text: String(turn.question || ""), status: "done" },
+        { role: "ai", text: String(turn.answer || ""), sources: Array.isArray(turn.sources) ? turn.sources : [], status: "done", question: String(turn.question || "") },
+      ]);
+      chats[chatStateKey(lectureId)] = log;
+      saveChat(lectureId, sessionId);
+      drawAll();
+    } catch { /* Local fallback remains available if the server history is unavailable. */ }
+  })();
 
   form.onsubmit = (event) => {
     event.preventDefault();
@@ -1921,10 +2723,39 @@ function tabChat(el) {
     if (previousLast < 0) box.innerHTML = "";               // clear the empty-state prompts
     box.insertAdjacentHTML("beforeend", msgHtml(userMsg, log.length - 2, log) + msgHtml(answer, log.length - 1, log));
     toBottom();                                              // your own message always scrolls into view
-    saveChat(lectureId);
-    streamAnswer(lectureId, answer);
+    saveChat(lectureId, sessionId);
+    streamAnswer(lectureId, answer, sessionId);
     input.focus();
   };
+}
+
+function addSavedMaterialHistory(el, lectureId, kind, items, activeId, onSelect, stale = () => false) {
+  if (!Array.isArray(items) || !items.length) return;
+  const anchor = el.querySelector(".summary-hero-card");
+  if (!anchor) return;
+  const rows = items.map((item) => {
+    const date = item.created_at ? new Date(item.created_at).toLocaleString() : "Saved version";
+    const current = item.is_current ? " · Current lecture" : "";
+    const selected = item.id === activeId ? " is-selected" : "";
+    return `<button type="button" class="saved-material-version${selected}" data-saved-material-id="${esc(item.id)}"><strong>${esc(date)}</strong><span>${Number(item.content_chars || 0).toLocaleString()} characters${esc(current)}</span></button>`;
+  }).join("");
+  anchor.insertAdjacentHTML("afterend", `<details class="saved-material-history"><summary>${ico("clock")} Saved versions (${items.length})</summary><div class="saved-material-version-list">${rows}</div></details>`);
+  el.querySelectorAll("[data-saved-material-id]").forEach((button) => {
+    button.addEventListener("click", async () => {
+      const id = button.dataset.savedMaterialId;
+      button.disabled = true;
+      try {
+        const material = await api(`/lectures/${encodeURIComponent(lectureId)}/saved-materials/${encodeURIComponent(id)}`);
+        if (stale()) return;
+        await onSelect(material);
+        el.querySelectorAll("[data-saved-material-id]").forEach((candidate) => {
+          candidate.classList.toggle("is-selected", candidate.dataset.savedMaterialId === id);
+        });
+      } catch (error) {
+        toast(error.message || "Could not open the saved version.");
+      } finally { button.disabled = false; }
+    });
+  });
 }
 
 function tabSummary(el, alive = () => true) {
@@ -1942,13 +2773,38 @@ function tabSummary(el, alive = () => true) {
         <div class="summary-skeleton"><i></i><i></i><i></i><i></i></div>
       </section>`;
     try {
-      const result = await runGenerationJob(
-        `/lectures/${lectureId}/summary/jobs`,
-        { refresh },
-        { alive: () => !stale(), onProgress: (job) => updateGenerationProgress(el, job) },
-      );
+      let savedItems = [];
+      let selectedSavedId = null;
+      let result = null;
+      if (!refresh) {
+        try {
+          const history = await api(`/lectures/${encodeURIComponent(lectureId)}/saved-materials?kind=summary`);
+          savedItems = history.items || [];
+          const currentSaved = savedItems.find((item) => item.is_current);
+          if (currentSaved) {
+            const saved = await api(`/lectures/${encodeURIComponent(lectureId)}/saved-materials/${encodeURIComponent(currentSaved.id)}`);
+            selectedSavedId = currentSaved.id;
+            result = { summary: saved.content };
+          }
+        } catch { /* Fall back to the existing cache-backed generation route. */ }
+      }
+      if (!result) {
+        result = await runGenerationJob(
+          `/lectures/${lectureId}/summary/jobs`,
+          { refresh },
+          { alive: () => !stale(), onProgress: (job) => updateGenerationProgress(el, job) },
+        );
+      }
       if (stale() || !result) return;
-      const text = String(result.summary || "").trim();
+      if (result.history_saved === false) toast("Your notes are ready, but the saved copy could not be stored. Please retry after checking your connection.");
+      if (!savedItems.length || refresh || !selectedSavedId) {
+        try {
+          const history = await api(`/lectures/${encodeURIComponent(lectureId)}/saved-materials?kind=summary`);
+          savedItems = history.items || [];
+          selectedSavedId = savedItems.find((item) => item.is_current)?.id || selectedSavedId;
+        } catch {}
+      }
+      let text = String(result.summary || "").trim();
       const words = text ? text.match(/\S+/g).length : 0;
       const readingMinutes = Math.max(1, Math.ceil(words / 220));
       const sections = extractSummarySections(text);
@@ -1969,6 +2825,25 @@ function tabSummary(el, alive = () => true) {
           </div>
           <footer class="summary-bottom-card"><div class="summary-bottom-icon">${ico("message-circle")}</div><div class="summary-bottom-copy"><strong>Want to understand a concept more deeply?</strong><p>Ask the study assistant to explain a point or walk through an example from this lecture.</p></div><button type="button" class="ghost" id="discuss-summary">Discuss with AI ${ico("arrow-up-right")}</button></footer>
         </section>`;
+      addSavedMaterialHistory(el, lectureId, "summary", savedItems, selectedSavedId, async (material) => {
+        text = String(material.content || "");
+        const documentEl = el.querySelector("#summary-document");
+        if (documentEl) documentEl.innerHTML = renderRichText(text, { headingPrefix: "summary", listItemAnchors: false });
+        const sectionNames = extractSummarySections(text);
+        const nav = el.querySelector(".summary-outline");
+        if (nav) nav.innerHTML = sectionNames.length
+          ? sectionNames.map((name, index) => `<a href="#summary-section-${index + 1}" data-summary-target="summary-section-${index + 1}"><span>${String(index + 1).padStart(2, "0")}</span><b>${esc(name)}</b></a>`).join("")
+          : `<a href="#summary-document" data-summary-target="summary-document"><span>01</span><b>Key ideas</b></a>`;
+        const wordsNow = text ? text.match(/\S+/g).length : 0;
+        const minutesNow = Math.max(1, Math.ceil(wordsNow / 220));
+        const meta = el.querySelector(".summary-meta-row");
+        if (meta) meta.innerHTML = `<span>${ico("clock")} About ${minutesNow} min read</span><i></i><span>${ico("layers")} ${wordsNow.toLocaleString()} words</span><i></i><span>${ico("book-open")} Saved lecture summary</span>`;
+        typesetMath(documentEl);
+        el.querySelectorAll("[data-summary-target]").forEach((link) => link.addEventListener("click", (event) => {
+          event.preventDefault();
+          el.querySelector(`[id="${link.dataset.summaryTarget}"]`)?.scrollIntoView({ behavior: "auto", block: "start" });
+        }));
+      }, stale);
       typesetMath(el.querySelector("#summary-document"));
       el.querySelectorAll("[data-summary-target]").forEach((link) => {
         link.addEventListener("click", (event) => {
@@ -2022,13 +2897,38 @@ function tabDetailedNotes(el, alive = () => true) {
         <div class="summary-skeleton"><i></i><i></i><i></i><i></i></div>
       </section>`;
     try {
-      const result = await runGenerationJob(
-        `/lectures/${lectureId}/detailed-notes/jobs`,
-        { refresh },
-        { alive: () => !stale(), onProgress: (job) => updateGenerationProgress(el, job) },
-      );
+      let savedItems = [];
+      let selectedSavedId = null;
+      let result = null;
+      if (!refresh) {
+        try {
+          const history = await api(`/lectures/${encodeURIComponent(lectureId)}/saved-materials?kind=detailed_notes`);
+          savedItems = history.items || [];
+          const currentSaved = savedItems.find((item) => item.is_current);
+          if (currentSaved) {
+            const saved = await api(`/lectures/${encodeURIComponent(lectureId)}/saved-materials/${encodeURIComponent(currentSaved.id)}`);
+            selectedSavedId = currentSaved.id;
+            result = { detailed_notes: saved.content };
+          }
+        } catch { /* Fall back to the existing cache-backed generation route. */ }
+      }
+      if (!result) {
+        result = await runGenerationJob(
+          `/lectures/${lectureId}/detailed-notes/jobs`,
+          { refresh },
+          { alive: () => !stale(), onProgress: (job) => updateGenerationProgress(el, job) },
+        );
+      }
       if (stale() || !result) return;
-      const text = String(result.detailed_notes || "").trim();
+      if (result.history_saved === false) toast("Your notes are ready, but the saved copy could not be stored. Please retry after checking your connection.");
+      if (!savedItems.length || refresh || !selectedSavedId) {
+        try {
+          const history = await api(`/lectures/${encodeURIComponent(lectureId)}/saved-materials?kind=detailed_notes`);
+          savedItems = history.items || [];
+          selectedSavedId = savedItems.find((item) => item.is_current)?.id || selectedSavedId;
+        } catch {}
+      }
+      let text = String(result.detailed_notes || "").trim();
       const words = text ? text.match(/\S+/g).length : 0;
       const readingMinutes = Math.max(1, Math.ceil(words / 220));
       const sections = extractSummarySections(text);
@@ -2051,6 +2951,25 @@ function tabDetailedNotes(el, alive = () => true) {
           </div>
           <footer class="summary-bottom-card"><div class="summary-bottom-icon">${ico("message-circle")}</div><div class="summary-bottom-copy"><strong>Need help with a difficult section?</strong><p>Ask the study assistant to explain it step by step or create a worked example based on this lecture.</p></div><button type="button" class="ghost" id="discuss-detailed-notes">Discuss with AI ${ico("arrow-up-right")}</button></footer>
         </section>`;
+      addSavedMaterialHistory(el, lectureId, "detailed_notes", savedItems, selectedSavedId, async (material) => {
+        text = String(material.content || "");
+        const documentEl = el.querySelector("#detailed-notes-document");
+        if (documentEl) documentEl.innerHTML = renderRichText(text, { headingPrefix: "detailed", listItemAnchors: false });
+        const sectionNames = extractSummarySections(text);
+        const nav = el.querySelector(".summary-outline");
+        if (nav) nav.innerHTML = sectionNames.length
+          ? sectionNames.map((name, index) => `<a href="#detailed-section-${index + 1}" data-detailed-target="detailed-section-${index + 1}"><span>${String(index + 1).padStart(2, "0")}</span><b>${esc(name)}</b></a>`).join("")
+          : `<a href="#detailed-notes-document" data-detailed-target="detailed-notes-document"><span>01</span><b>Detailed notes</b></a>`;
+        const wordsNow = text ? text.match(/\S+/g).length : 0;
+        const minutesNow = Math.max(1, Math.ceil(wordsNow / 220));
+        const meta = el.querySelector(".summary-meta-row");
+        if (meta) meta.innerHTML = `<span>${ico("clock")} About ${minutesNow} min read</span><i></i><span>${ico("layers")} ${wordsNow.toLocaleString()} words</span><i></i><span>${ico("book-open")} Saved detailed notes</span>`;
+        typesetMath(documentEl);
+        el.querySelectorAll("[data-detailed-target]").forEach((link) => link.addEventListener("click", (event) => {
+          event.preventDefault();
+          el.querySelector(`[id="${link.dataset.detailedTarget}"]`)?.scrollIntoView({ behavior: "auto", block: "start" });
+        }));
+      }, stale);
       typesetMath(el.querySelector("#detailed-notes-document"));
       el.querySelectorAll("[data-detailed-target]").forEach((link) => {
         link.addEventListener("click", (event) => {
@@ -2090,54 +3009,161 @@ function tabDetailedNotes(el, alive = () => true) {
 
 function tabQuiz(el, alive = () => true) {
   const lectureId = current;
-  el.innerHTML = `<div class="row"><label>Questions <select id="n">${[3, 5, 8, 10].map((n) => `<option ${n === 5 ? "selected" : ""}>${n}</option>`).join("")}</select></label><button class="btn" id="gen">Generate quiz</button></div><div id="qz"></div>`;
+  el.innerHTML = `<div class="row"><label>Questions <select id="n">${[3, 5, 8, 10].map((n) => `<option ${n === 5 ? "selected" : ""}>${n}</option>`).join("")}</select></label><button class="btn" id="gen">Generate quiz</button></div><p class="saved-quiz-status" id="saved-quiz-status" role="status"></p><section class="saved-quiz-history"><header><h3>Previous quizzes</h3><p>Open a saved quiz without generating it again.</p></header><div id="saved-quiz-list"><p class="sub">Loading saved quizzes…</p></div></section><div id="qz"></div>`;
   const out = el.querySelector("#qz");
   const gen = el.querySelector("#gen");
   const count = el.querySelector("#n");
+  const historyList = el.querySelector("#saved-quiz-list");
+  const status = el.querySelector("#saved-quiz-status");
   count.value = String(appSettings.quizQuestionCount);
+  let quizHistory = [];
+  let currentQuizSession = null;
+
+  const refreshQuizHistory = async () => {
+    if (!historyList || !alive()) return [];
+    try {
+      const data = await api(`/lectures/${encodeURIComponent(lectureId)}/quiz-history`);
+      quizHistory = data.quizzes || [];
+      historyList.innerHTML = quizHistory.length ? `<div class="saved-quiz-list">${quizHistory.map((item) => {
+        const score = item.latest_score == null ? "Not attempted" : `${Number(item.latest_score).toFixed(0)}% latest score`;
+        const currentLabel = item.is_current ? " · Current lecture version" : " · Previous lecture version";
+        return `<button type="button" class="saved-quiz-item" data-saved-quiz-id="${esc(item.id)}"><strong>${esc(fmt(item.created_at) || "Saved quiz")}</strong><span>${Number(item.question_count || 0)} questions · ${Number(item.attempt_count || 0)} attempts · ${esc(score)}${esc(currentLabel)}</span></button>`;
+      }).join("")}</div>` : `<p class="empty">No saved quizzes yet. Your first completed quiz will be saved here.</p>`;
+      return quizHistory;
+    } catch (error) {
+      historyList.innerHTML = `<p class="err">${esc(error.message || "Could not load quiz history.")}</p>`;
+      return [];
+    }
+  };
+
+  const openSavedQuiz = async (quizId, { automatic = false } = {}) => {
+    const saved = await api(`/lectures/${encodeURIComponent(lectureId)}/quiz-history/${encodeURIComponent(quizId)}`);
+    if (!alive()) return;
+    currentQuizSession = { id: saved.quiz_id, question_count: (saved.questions || []).length };
+    if ([3, 5, 8, 10].includes(currentQuizSession.question_count)) {
+      count.value = String(currentQuizSession.question_count);
+    }
+    gen.textContent = "Generate new quiz";
+    if (status) status.textContent = automatic
+      ? "Your saved quiz has been reopened. It will not be generated again unless you choose Generate new quiz."
+      : "Saved quiz reopened. Your previous attempts are shown below.";
+    renderQuiz(out, saved.questions || [], saved.quiz_id, lectureId, alive, saved.attempts || [], async () => {
+      await refreshQuizHistory();
+    });
+  };
+
+  historyList.addEventListener("click", async (event) => {
+    const button = event.target.closest("[data-saved-quiz-id]");
+    if (!button) return;
+    button.disabled = true;
+    try {
+      await openSavedQuiz(button.dataset.savedQuizId);
+    } catch (error) { if (alive()) toast(error.message || "Could not open saved quiz."); }
+    finally { button.disabled = false; }
+  });
+
   count.onchange = () => {
     const nextCount = Number(count.value);
     if (SETTING_OPTIONS.quizQuestionCount.includes(nextCount)) { appSettings.quizQuestionCount = nextCount; persistSettings(); }
+    currentQuizSession = null;
+    const matching = quizHistory.find((item) => item.is_current && Number(item.question_count) === nextCount);
+    if (matching) {
+      gen.textContent = "Open saved quiz";
+      if (status) status.textContent = "A saved quiz with this question count is available. Select it from Previous quizzes to reopen it.";
+    } else {
+      gen.textContent = "Generate quiz";
+      if (status) status.textContent = "No saved quiz matches this question count and current lecture version.";
+    }
   };
+
   gen.onclick = async () => {
+    const selectedCount = Number(count.value);
+    const existing = quizHistory.find((item) => item.is_current && Number(item.question_count) === selectedCount);
+    if (existing && !currentQuizSession) {
+      try { await openSavedQuiz(existing.id); }
+      catch (error) { if (alive()) toast(error.message || "Could not open saved quiz."); }
+      return;
+    }
     gen.disabled = true;
-    out.innerHTML = `<section class="summary-loading-card"><div class="summary-loading-icon"><span class="processing-spinner"></span></div><div><strong>Generating your quiz</strong><p data-generation-stage>Submitting quiz to the background generation queue…</p><div class="generation-progress-track"><div data-generation-progress></div></div><span class="generation-progress-label" data-generation-percent>Queued</span></div></section>`;
+    out.innerHTML = `<section class="summary-loading-card"><div class="summary-loading-icon"><span class="processing-spinner"></span></div><div><strong>Preparing your quiz</strong><p data-generation-stage>${currentQuizSession ? "Creating a fresh quiz version…" : "Checking saved quiz content and preparing your quiz…"}</p><div class="generation-progress-track"><div data-generation-progress></div></div><span class="generation-progress-label" data-generation-percent>Queued</span></div></section>`;
     try {
       const result = await runGenerationJob(
-        `/lectures/${lectureId}/quiz/jobs`,
-        { num_questions: +count.value, refresh: false },
+        `/lectures/${encodeURIComponent(lectureId)}/quiz/jobs`,
+        { num_questions: selectedCount, refresh: Boolean(existing || currentQuizSession) },
         { alive, onProgress: (job) => updateGenerationProgress(out, job) },
       );
       if (!alive() || !result) return;
-      const questions = result.questions || [];
-      renderQuiz(out, questions.filter((q) => q.question && q.options && q.answer));
-    } catch (e) {
-      if (alive()) out.innerHTML = `<p class="err">${esc(e.message)}</p>`;
+      currentQuizSession = { id: result.quiz_id, question_count: (result.questions || []).length };
+      gen.textContent = "Generate new quiz";
+      if (status) status.textContent = "Your quiz has been saved. Reopen it from Previous quizzes whenever you return.";
+      renderQuiz(out, (result.questions || []).filter((q) => q.question && q.options), result.quiz_id, lectureId, alive, [], async () => {
+        await refreshQuizHistory();
+      });
+      await refreshQuizHistory();
+    } catch (error) {
+      if (alive()) out.innerHTML = `<p class="err">${esc(error.message)}</p>`;
     } finally { gen.disabled = false; }
   };
+
+  (async () => {
+    const items = await refreshQuizHistory();
+    if (!alive()) return;
+    const preferredCount = Number(count.value);
+    const current = items.find((item) => item.is_current && Number(item.question_count) === preferredCount)
+      || items.find((item) => item.is_current);
+    if (current) {
+      try { await openSavedQuiz(current.id, { automatic: true }); }
+      catch (error) { if (alive()) toast(error.message || "Could not reopen the saved quiz."); }
+    }
+  })();
 }
 
-function renderQuiz(out, qs) {
+function renderQuiz(out, qs, quizId, lectureId, alive = () => true, attempts = [], onAttemptSaved = () => {}) {
   if (!out || !out.isConnected) return;
   if (!qs.length) { out.innerHTML = `<p class="err">No usable questions came back. Generate the quiz again.</p>`; return; }
-  out.innerHTML = `<form id="qf">${qs.map((q, i) => `<fieldset class="card"><legend>${i + 1}. ${esc(q.question)}</legend>${Object.entries(q.options).map(([k, v]) => `<label class="opt"><input type="radio" name="q${i}" value="${esc(k)}"> <b>${esc(k)}.</b> ${esc(v)}</label>`).join("")}<p class="why" hidden></p></fieldset>`).join("")}<button class="btn">Check answers</button> <span id="score"></span></form>`;
+  if (!quizId) { out.innerHTML = `<p class="err">This quiz could not be prepared for score tracking. Generate it again.</p>`; return; }
+  const attemptHistory = attempts.length ? `<section class="saved-quiz-attempts"><h3>Previous attempts</h3>${attempts.map((item) => {
+    const result = item.result || {};
+    return `<div class="saved-quiz-attempt"><strong>${Number(result.score || 0)} / ${Number(result.total || 0)} (${Number(result.percentage || 0).toFixed(0)}%)</strong><span>${esc(fmt(item.attempted_at) || "Saved attempt")}</span></div>`;
+  }).join("")}</section>` : "";
+  out.innerHTML = `${attemptHistory}<form id="qf">${qs.map((q, i) => `<fieldset class="card"><legend>${i + 1}. ${esc(q.question)}</legend>${Object.entries(q.options).map(([k, v]) => `<label class="opt"><input type="radio" name="q${i}" value="${esc(k)}"> <b>${esc(k)}.</b> ${esc(v)}</label>`).join("")}<p class="why" hidden></p></fieldset>`).join("")}<button class="btn" type="submit">Check answers</button> <span id="score" role="status"></span></form>`;
   const form = out.querySelector("#qf");
-  form.onsubmit = (e) => {
+  form.onsubmit = async (e) => {
     e.preventDefault();
-    let ok = 0;
-    const sets = form.querySelectorAll("fieldset");
-    qs.forEach((q, i) => {
-      const pick = sets[i].querySelector("input:checked")?.value;
-      const right = pick === q.answer;
-      ok += right;
-      sets[i].classList.toggle("right", right);
-      sets[i].classList.toggle("wrong", !right);
-      const w = sets[i].querySelector(".why");
-      w.hidden = false;
-      w.textContent = (right ? "Correct. " : `Answer: ${q.answer}. `) + (q.explanation || "");
-    });
+    if (!alive()) return;
+    const submitButton = form.querySelector('button[type="submit"]');
     const score = form.querySelector("#score");
-    if (score) score.textContent = `You got ${ok} of ${qs.length}.`;
+    const sets = form.querySelectorAll("fieldset");
+    const answers = qs.map((q, i) => sets[i].querySelector("input:checked")?.value || null);
+    submitButton.disabled = true;
+    if (score) score.textContent = "Saving and checking your answers...";
+    try {
+      const scored = await post(`/lectures/${encodeURIComponent(lectureId)}/quiz/attempts`, {
+        quiz_id: quizId,
+        submission_id: makeSubmissionId(),
+        answers,
+      });
+      if (!alive()) return;
+      (scored.results || []).forEach((result, index) => {
+        const fieldset = sets[index];
+        if (!fieldset) return;
+        fieldset.classList.toggle("right", Boolean(result.is_correct));
+        fieldset.classList.toggle("wrong", !result.is_correct);
+        const explanation = fieldset.querySelector(".why");
+        if (explanation) {
+          explanation.hidden = false;
+          explanation.textContent = (result.is_correct ? "Correct. " : `Correct answer: ${result.correct_answer}. `) + (result.explanation || "");
+        }
+      });
+      if (score) score.textContent = `You got ${scored.score} of ${scored.total} (${Math.round(Number(scored.percentage) || 0)}%). Result saved.`;
+      form.querySelectorAll('input[type="radio"]').forEach((input) => { input.disabled = true; });
+      submitButton.textContent = "Attempt saved";
+      onAttemptSaved();
+    } catch (error) {
+      if (!alive()) return;
+      if (score) score.textContent = error.message || "Your attempt could not be saved.";
+      submitButton.disabled = false;
+    }
   };
 }
 

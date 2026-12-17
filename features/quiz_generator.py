@@ -21,6 +21,7 @@ def build_quiz_prompt(lecture_text: str, num_questions: int) -> str:
         "questions": [
             {
                 "question": "What is the main concept?",
+                "topic": "A concise syllabus topic",
                 "options": {
                     "A": "First option",
                     "B": "Second option",
@@ -36,7 +37,7 @@ def build_quiz_prompt(lecture_text: str, num_questions: int) -> str:
 
     return f"""You are an AI study assistant.
 Generate exactly {num_questions} multiple-choice questions from the lecture content below.
-Each question must have 4 options (A, B, C, D) and exactly one correct answer.
+Each question must have 4 options (A, B, C, D), exactly one correct answer, and a concise topic label (2-6 words) identifying the specific syllabus concept tested. Similar concepts must use consistent topic labels.
 
 Return ONLY a valid JSON object, with no explanation outside the JSON and no Markdown fences.
 The object must contain a top-level "questions" array, as shown in this example:
@@ -134,6 +135,10 @@ def generate_quiz(
 
             if question["answer"] not in {"A", "B", "C", "D"}:
                 raise ValueError("Question answer must be A, B, C or D")
+
+            # Optional metadata keeps cached/older quiz payloads compatible.
+            topic = question.get("topic")
+            question["topic"] = str(topic).strip()[:100] if isinstance(topic, str) and topic.strip() else ""
 
         print(f"Quiz generated! {len(questions)} questions")
         if on_progress:

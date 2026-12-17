@@ -35,6 +35,12 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 
 import auth_store
+from storage import classrooms as classroom_store
+from storage import classroom_content as classroom_content_store
+from storage import activity as activity_store
+from storage import analytics as analytics_store
+from storage import phase5 as phase5_store
+from storage import study_history as study_history_store
 
 ALLOWED_EXTENSIONS = {"mp4", "mkv", "avi", "mov", "webm", "mp3", "wav", "m4a", "ogg", "flac"}
 REFERENCE_EXTENSIONS = {"pdf", "docx", "pptx", "txt", "md"}
@@ -292,13 +298,39 @@ def lecture_belongs_to_user(lecture: dict, user: dict) -> bool:
         return False
 
 
-def require_lecture_access(lecture_id: str, user: dict) -> dict:
-    from core.vector_store import get_lecture
-    lecture = get_lecture(lecture_id)
-    if not lecture or not lecture_belongs_to_user(lecture, user):
-        # Use 404 rather than confirming that another user's lecture exists.
+def require_owned_lecture_access(lecture_id: str, user: dict) -> dict:
+    """Return a lecture only when the caller owns it (or is an admin).
+
+    Resolve through the shared access guard first so all lecture lookups use
+    the same access path. Then apply the stricter ownership requirement for
+    destructive or metadata-changing operations.
+    """
+    lecture = require_lecture_access(lecture_id, user)
+    if not lecture_belongs_to_user(lecture, user):
         raise HTTPException(404, "Lecture not found")
     return lecture
+
+
+def require_lecture_access(lecture_id: str, user: dict) -> dict:
+    """Allow owners, admins, and students enrolled in a classroom sharing it."""
+    from core.vector_store import get_lecture
+    lecture = get_lecture(lecture_id)
+    if not lecture:
+        raise HTTPException(404, "Lecture not found")
+    if lecture_belongs_to_user(lecture, user):
+        return lecture
+    owner_user_id = lecture.get("owner_user_id")
+    if user.get("role") == "student" and owner_user_id is not None:
+        try:
+            shared = classroom_content_store.student_has_shared_lecture_access(
+                user["id"], lecture_id, int(owner_user_id)
+            )
+        except (TypeError, ValueError):
+            shared = False
+        if shared:
+            return lecture
+    # Use 404 rather than confirming that another user's lecture exists.
+    raise HTTPException(404, "Lecture not found")
 
 # ── In-memory state (replaces st.session_state) ──────────────────────────────
 JOBS: dict[str, dict] = {}                 # job_id -> progress of a processing run
@@ -460,6 +492,51 @@ def with_title(lecture: dict) -> dict:
     else:
         out["title"] = load_titles().get(lecture["id"], lecture.get("title", "Untitled lecture"))
     return out
+
+
+def _record_student_activity(
+    user: dict, lecture_id: str, event_type: str, *, event_key: str | None = None,
+    lecture: dict | None = None, metadata: dict | None = None,
+) -> int:
+    """Best-effort, privacy-minimised classroom activity recording.
+
+    Activity storage must never make an existing study operation fail. Only
+    student activity is recorded, and storage only writes rows for classrooms
+    that currently share the lecture with that student.
+    """
+    if user.get("role") != "student":
+        return 0
+    safe_metadata = dict(metadata or {})
+    title = ""
+    try:
+        if lecture:
+            title = str(with_title(lecture).get("title") or "")
+        if title:
+            safe_metadata["lecture_title"] = title[:200]
+        return activity_store.record_activity(
+            int(user["id"]), str(lecture_id), event_type,
+            event_key=event_key, metadata=safe_metadata,
+        )
+    except Exception:
+        LOGGER.exception("Could not record student activity (%s) for lecture %s", event_type, lecture_id)
+        return 0
+
+
+def _persist_user_study_material(
+    user: dict, lecture_id: str, lecture: dict | None, docs: list, material_type: str, content: str,
+) -> bool:
+    """Save a personal durable copy without changing the shared generation cache."""
+    try:
+        from storage.generated_content import documents_fingerprint
+        title = str(with_title(lecture or {}).get("title") or "Untitled lecture") if lecture else "Untitled lecture"
+        study_history_store.save_study_material(
+            int(user["id"]), str(lecture_id), title, material_type,
+            documents_fingerprint(docs), content,
+        )
+        return True
+    except Exception:
+        LOGGER.exception("Could not persist %s history for user %s and lecture %s", material_type, user.get("id"), lecture_id)
+        return False
 
 
 def cache_runtime(lecture_id: str, runtime: dict) -> None:
@@ -796,7 +873,10 @@ def _run_generation_job(job: dict) -> None:
                 before_generate=lambda: enforce_model_request_limit(owner_user_id),
             )
             partial_output.flush()
-            result = {"summary": content}
+            history_saved = _persist_user_study_material(
+                {"id": owner_user_id}, lecture_id, lecture, docs, "summary", content
+            )
+            result = {"summary": content, "history_saved": history_saved}
         elif job_type == "detailed_notes":
             from features.detailed_notes import generate_detailed_notes
             update_generation_job(job_id, stage="Preparing detailed lecture notes", progress=15)
@@ -820,7 +900,10 @@ def _run_generation_job(job: dict) -> None:
                 before_generate=lambda: enforce_model_request_limit(owner_user_id),
             )
             partial_output.flush()
-            result = {"detailed_notes": content}
+            history_saved = _persist_user_study_material(
+                {"id": owner_user_id}, lecture_id, lecture, docs, "detailed_notes", content
+            )
+            result = {"detailed_notes": content, "history_saved": history_saved}
         elif job_type.startswith("quiz_"):
             from features.quiz_generator import generate_quiz
             question_count = int(request.get("num_questions", 5))
@@ -840,7 +923,21 @@ def _run_generation_job(job: dict) -> None:
             questions = json.loads(serialized)
             if not questions:
                 raise RuntimeError("The AI returned no valid quiz questions. Please try generating the quiz again.")
-            result = {"questions": questions}
+            from storage.generated_content import documents_fingerprint
+            source_hash = documents_fingerprint(docs)
+            session, _created = activity_store.create_or_get_quiz_session(
+                str(job_id), owner_user_id, lecture_id, questions,
+                source_hash=source_hash, refresh=bool(request.get("refresh")),
+            )
+            saved_session = activity_store.get_quiz_session(
+                str(session["id"]), owner_user_id, lecture_id
+            ) or {}
+            saved_questions = saved_session.get("questions") or questions
+            safe_questions = [
+                {key: value for key, value in question.items() if key not in {"answer", "explanation"}}
+                for question in saved_questions if isinstance(question, dict)
+            ]
+            result = {"questions": safe_questions, "quiz_id": str(session["id"])}
         else:
             raise RuntimeError("Unknown generation job type.")
 
@@ -946,7 +1043,7 @@ def get_runtime(lecture_id: str) -> dict:
 
 
 def get_engine(lecture_id: str, session_id: str, user_id: int):
-    """Return a chat engine isolated to one authenticated user and session."""
+    """Return a chat engine isolated to one authenticated, durable conversation."""
     key = (str(lecture_id), int(user_id), session_id)
     with ENGINE_LOCK:
         eng = ENGINES.get(key)
@@ -961,6 +1058,16 @@ def get_engine(lecture_id: str, session_id: str, user_id: int):
         eng = ENGINES.get(key)
         if eng is None:
             eng = RAGEngine(rt["dense"], rt["bm25"])
+            # Restore the last memory window from the authenticated user's own
+            # saved conversation. Persistence errors must not break RAG chat.
+            try:
+                for turn in study_history_store.list_chat_turns(
+                    int(user_id), str(lecture_id), str(session_id), limit=5
+                ):
+                    eng.memory.add_user_message(turn["question"])
+                    eng.memory.add_ai_message(turn["answer"])
+            except Exception:
+                LOGGER.exception("Could not restore saved chat memory for lecture %s", lecture_id)
             if len(ENGINES) >= MAX_ENGINES:
                 ENGINES.pop(next(iter(ENGINES)))
             ENGINES[key] = eng
@@ -1468,6 +1575,71 @@ class RegisterRequest(BaseModel):
     display_name: str = Field(min_length=1, max_length=100)
     password: str = Field(min_length=12, max_length=256)
     role: Literal["student", "faculty"] = "student"
+    classroom_code: str | None = Field(default=None, max_length=32)
+
+
+class ClassroomCreateRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+    subject: str = Field(min_length=1, max_length=100)
+    department: str = Field(default="", max_length=100)
+    semester: str = Field(default="", max_length=30)
+    academic_year: str = Field(default="", max_length=30)
+
+
+class ClassroomJoinRequest(BaseModel):
+    code: str = Field(min_length=8, max_length=32)
+
+
+class ClassroomInviteRequest(BaseModel):
+    expires_in_days: int = Field(default=30, ge=1, le=365)
+    max_uses: int | None = Field(default=100, ge=1, le=5000)
+
+
+class ClassroomResourceCreateRequest(BaseModel):
+    lecture_id: str = Field(min_length=1, max_length=128)
+
+
+class ClassroomAnnouncementRequest(BaseModel):
+    title: str = Field(min_length=1, max_length=120)
+    body: str = Field(min_length=1, max_length=5000)
+    is_pinned: bool = False
+
+
+class StudentActivityEventRequest(BaseModel):
+    lecture_id: str = Field(min_length=1, max_length=128)
+    event_type: Literal["lecture_opened", "summary_accessed", "detailed_notes_accessed"]
+    event_key: str | None = Field(default=None, max_length=120)
+
+
+class QuizAttemptSubmitRequest(BaseModel):
+    quiz_id: str = Field(min_length=1, max_length=64)
+    submission_id: str = Field(min_length=8, max_length=100)
+    answers: list[str | None] = Field(min_length=1, max_length=10)
+
+
+class ClassroomDoubtCreateRequest(BaseModel):
+    title: str = Field(min_length=1, max_length=160)
+    body: str = Field(min_length=1, max_length=5000)
+    lecture_id: str | None = Field(default=None, max_length=128)
+
+
+class ClassroomDoubtResponseRequest(BaseModel):
+    response: str = Field(min_length=1, max_length=5000)
+    status: Literal["answered", "resolved"] = "answered"
+
+
+class QuestionPaperGenerateRequest(BaseModel):
+    lecture_id: str = Field(min_length=1, max_length=128)
+    title: str = Field(default="Question Paper", min_length=1, max_length=160)
+    difficulty: Literal["mixed", "easy", "medium", "hard"] = "mixed"
+    question_type: Literal["mixed", "mcq", "short_answer", "long_answer"] = "mixed"
+    num_questions: int = Field(default=5, ge=1, le=12)
+    marks_per_question: int = Field(default=2, ge=1, le=20)
+
+
+class FacultyInterventionUpdateRequest(BaseModel):
+    status: Literal["open", "in_progress", "resolved", "dismissed"]
+    faculty_note: str = Field(default="", max_length=2000)
 
 
 class LoginRequest(BaseModel):
@@ -1475,18 +1647,49 @@ class LoginRequest(BaseModel):
     password: str = Field(min_length=1, max_length=256)
 
 
+class DisplayNameUpdateRequest(BaseModel):
+    display_name: str = Field(min_length=1, max_length=100)
+
+    @field_validator("display_name")
+    @classmethod
+    def clean_display_name(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Display name cannot be empty.")
+        return cleaned
+
+
 @app.post("/api/auth/register")
 def register(req: RegisterRequest, response: Response, request: Request):
     client = request.client.host if request.client else "unknown"
     if not allow_auth_attempt(client):
         raise HTTPException(429, "Too many authentication attempts. Try again in a few minutes.")
+    classroom_code = (req.classroom_code or "").strip()
+    if classroom_code and req.role != "student":
+        raise HTTPException(400, "Only student accounts can use a classroom invitation code.")
+    if classroom_code:
+        try:
+            classroom_store.validate_invite_code(classroom_code)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
     try:
         user = auth_store.create_user(req.email, req.display_name, req.password, req.role)
     except ValueError as exc:
         raise HTTPException(400, str(exc))
+
+    enrollment = None
+    if classroom_code:
+        try:
+            enrollment = classroom_store.join_classroom_by_code(user["id"], classroom_code)
+        except ValueError as exc:
+            # Do not leave a half-registered account if the invite becomes invalid
+            # between pre-validation and enrollment (e.g. max-uses race).
+            auth_store.delete_user(user["id"])
+            raise HTTPException(400, str(exc))
+
     token, csrf_token = auth_store.create_session(user["id"])
     set_session_cookie(response, token)
-    return {"user": user, "csrf_token": csrf_token}
+    return {"user": user, "csrf_token": csrf_token, "classroom": enrollment}
 
 
 @app.post("/api/auth/login")
@@ -1509,11 +1712,544 @@ def me(request: Request, user: dict = Depends(current_user)):
     return {"user": user, "csrf_token": session["csrf_token"]}
 
 
+@app.patch("/api/auth/profile")
+def update_profile(req: DisplayNameUpdateRequest, user: dict = Depends(current_user)):
+    """Allow any active account to edit its own display name only."""
+    try:
+        updated = auth_store.update_display_name(user["id"], req.display_name)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    if updated is None:
+        raise HTTPException(status_code=404, detail="Account was not found or is inactive.")
+    return {"user": updated}
+
+
 @app.post("/api/auth/logout")
 def logout(request: Request, response: Response, user: dict = Depends(current_user)):
     auth_store.revoke_session(request.cookies.get(SESSION_COOKIE))
     clear_session_cookie(response)
     return {"logged_out": True}
+
+
+@app.get("/api/classrooms")
+def list_classrooms(user: dict = Depends(current_user)):
+    if user["role"] == "faculty":
+        return classroom_store.list_faculty_classrooms(user["id"])
+    if user["role"] == "student":
+        return classroom_store.list_student_classrooms(user["id"])
+    raise HTTPException(403, "Only students and faculty can access classrooms.")
+
+
+@app.post("/api/classrooms/join")
+def join_classroom(req: ClassroomJoinRequest, user: dict = Depends(require_roles("student"))):
+    try:
+        return classroom_store.join_classroom_by_code(user["id"], req.code)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+
+
+@app.post("/api/faculty/classrooms")
+def create_classroom(req: ClassroomCreateRequest, user: dict = Depends(require_roles("faculty"))):
+    try:
+        return classroom_store.create_classroom(user["id"], req.model_dump())
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+
+
+@app.get("/api/faculty/classrooms/{classroom_id}")
+def faculty_classroom_detail(classroom_id: str, user: dict = Depends(require_roles("faculty"))):
+    classroom = classroom_store.get_faculty_classroom_detail(classroom_id, user["id"])
+    if not classroom:
+        raise HTTPException(404, "Classroom not found")
+    classroom["resources"] = _live_classroom_resources(
+        classroom_content_store.list_faculty_resources(classroom_id, user["id"])
+    )
+    classroom["announcements"] = classroom_content_store.list_faculty_announcements(
+        classroom_id, user["id"]
+    )
+    return classroom
+
+
+@app.post("/api/faculty/classrooms/{classroom_id}/invites")
+def create_classroom_invite(
+    classroom_id: str, req: ClassroomInviteRequest, user: dict = Depends(require_roles("faculty"))
+):
+    try:
+        invite = classroom_store.create_invite(
+            classroom_id, user["id"], req.expires_in_days, req.max_uses
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    if not invite:
+        raise HTTPException(404, "Classroom not found")
+    return invite
+
+
+@app.delete("/api/faculty/classrooms/{classroom_id}/invites/{invite_id}")
+def revoke_classroom_invite(
+    classroom_id: str, invite_id: str, user: dict = Depends(require_roles("faculty"))
+):
+    if not classroom_store.get_faculty_classroom(classroom_id, user["id"]):
+        raise HTTPException(404, "Classroom not found")
+    if not classroom_store.revoke_invite(classroom_id, invite_id, user["id"]):
+        raise HTTPException(404, "Invitation not found or already revoked")
+    return {"revoked": True, "invite_id": invite_id}
+
+
+@app.delete("/api/faculty/classrooms/{classroom_id}/students/{student_user_id}")
+def remove_classroom_student(
+    classroom_id: str, student_user_id: int, user: dict = Depends(require_roles("faculty"))
+):
+    if not classroom_store.get_faculty_classroom(classroom_id, user["id"]):
+        raise HTTPException(404, "Classroom not found")
+    if not classroom_store.remove_student(classroom_id, student_user_id, user["id"]):
+        raise HTTPException(404, "Student is not enrolled in this classroom")
+    return {"removed": True, "student_user_id": student_user_id}
+
+
+def _live_classroom_resources(resources: list[dict]) -> list[dict]:
+    """Filter stale shared-resource rows against the existing lecture registry."""
+    if not resources:
+        return []
+    from core.vector_store import get_lecture
+    live = []
+    for resource in resources:
+        lecture = get_lecture(str(resource.get("lecture_id") or ""))
+        if not lecture:
+            continue
+        try:
+            if int(lecture.get("owner_user_id")) != int(resource.get("faculty_user_id")):
+                continue
+        except (TypeError, ValueError):
+            continue
+        item = dict(resource)
+        display_lecture = with_title(lecture)
+        item.update({
+            "lecture_title": display_lecture.get("title") or item.get("lecture_title") or "Shared lecture",
+            "content_type": lecture.get("content_type") or item.get("content_type") or "lecture",
+            "num_chunks": int(lecture.get("num_chunks") or 0),
+        })
+        live.append(item)
+    return live
+
+
+@app.post("/api/faculty/classrooms/{classroom_id}/resources")
+def share_classroom_resource(
+    classroom_id: str,
+    req: ClassroomResourceCreateRequest,
+    user: dict = Depends(require_roles("faculty")),
+):
+    if not classroom_store.get_faculty_classroom(classroom_id, user["id"]):
+        raise HTTPException(404, "Classroom not found")
+    lecture = require_owned_lecture_access(req.lecture_id, user)
+    try:
+        resource = classroom_content_store.add_classroom_resource(classroom_id, user["id"], lecture)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    return resource
+
+
+@app.delete("/api/faculty/classrooms/{classroom_id}/resources/{resource_id}")
+def unshare_classroom_resource(
+    classroom_id: str,
+    resource_id: str,
+    user: dict = Depends(require_roles("faculty")),
+):
+    if not classroom_store.get_faculty_classroom(classroom_id, user["id"]):
+        raise HTTPException(404, "Classroom not found")
+    if not classroom_content_store.remove_classroom_resource(classroom_id, resource_id, user["id"]):
+        raise HTTPException(404, "Shared resource not found")
+    return {"unshared": True, "resource_id": resource_id}
+
+
+@app.post("/api/faculty/classrooms/{classroom_id}/announcements")
+def post_classroom_announcement(
+    classroom_id: str,
+    req: ClassroomAnnouncementRequest,
+    user: dict = Depends(require_roles("faculty")),
+):
+    if not classroom_store.get_faculty_classroom(classroom_id, user["id"]):
+        raise HTTPException(404, "Classroom not found")
+    try:
+        return classroom_content_store.create_announcement(
+            classroom_id, user["id"], req.title, req.body, req.is_pinned
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+
+
+@app.patch("/api/faculty/classrooms/{classroom_id}/announcements/{announcement_id}")
+def edit_classroom_announcement(
+    classroom_id: str,
+    announcement_id: str,
+    req: ClassroomAnnouncementRequest,
+    user: dict = Depends(require_roles("faculty")),
+):
+    if not classroom_store.get_faculty_classroom(classroom_id, user["id"]):
+        raise HTTPException(404, "Classroom not found")
+    try:
+        announcement = classroom_content_store.update_announcement(
+            classroom_id, announcement_id, user["id"], req.title, req.body, req.is_pinned
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    if not announcement:
+        raise HTTPException(404, "Announcement not found")
+    return announcement
+
+
+@app.delete("/api/faculty/classrooms/{classroom_id}/announcements/{announcement_id}")
+def delete_classroom_announcement(
+    classroom_id: str,
+    announcement_id: str,
+    user: dict = Depends(require_roles("faculty")),
+):
+    if not classroom_store.get_faculty_classroom(classroom_id, user["id"]):
+        raise HTTPException(404, "Classroom not found")
+    if not classroom_content_store.delete_announcement(classroom_id, announcement_id, user["id"]):
+        raise HTTPException(404, "Announcement not found")
+    return {"deleted": True, "announcement_id": announcement_id}
+
+
+@app.get("/api/classrooms/{classroom_id}")
+def student_classroom_detail(
+    classroom_id: str, user: dict = Depends(require_roles("student"))
+):
+    classroom = next(
+        (item for item in classroom_store.list_student_classrooms(user["id"])
+         if str(item.get("id")) == str(classroom_id)),
+        None,
+    )
+    if not classroom:
+        raise HTTPException(404, "Classroom not found")
+    resources = classroom_content_store.list_student_classroom_resources(user["id"], classroom_id)
+    announcements = classroom_content_store.list_student_announcements(user["id"], classroom_id)
+    if resources is None or announcements is None:
+        raise HTTPException(404, "Classroom not found")
+    classroom["resources"] = _live_classroom_resources(resources)
+    classroom["announcements"] = announcements
+    return classroom
+
+
+@app.post("/api/activity/events")
+def record_student_activity_event(
+    req: StudentActivityEventRequest, user: dict = Depends(require_roles("student"))
+):
+    lecture = require_lecture_access(req.lecture_id, user)
+    inserted = _record_student_activity(
+        user, req.lecture_id, req.event_type,
+        event_key=req.event_key, lecture=lecture,
+    )
+    return {"recorded": inserted > 0, "classrooms_recorded": inserted}
+
+
+@app.get("/api/faculty/classrooms/{classroom_id}/analytics")
+def faculty_classroom_analytics(
+    classroom_id: str,
+    user: dict = Depends(require_roles("faculty")),
+):
+    report = analytics_store.get_classroom_analytics(classroom_id, user["id"])
+    if report is None:
+        raise HTTPException(404, "Classroom not found")
+    return report
+
+
+@app.get("/api/faculty/classrooms/{classroom_id}/students/{student_user_id}/performance")
+def faculty_student_performance(
+    classroom_id: str,
+    student_user_id: int,
+    user: dict = Depends(require_roles("faculty")),
+):
+    report = analytics_store.get_student_performance(
+        classroom_id, student_user_id, user["id"]
+    )
+    if report is None:
+        raise HTTPException(404, "Student or classroom not found")
+    return report
+
+
+@app.get("/api/faculty/classrooms/{classroom_id}/reports/progress.csv")
+def faculty_classroom_progress_report(
+    classroom_id: str,
+    user: dict = Depends(require_roles("faculty")),
+):
+    content = analytics_store.classroom_progress_csv(classroom_id, user["id"])
+    if content is None:
+        raise HTTPException(404, "Classroom not found")
+    classroom = classroom_store.get_faculty_classroom(classroom_id, user["id"]) or {}
+    filename = analytics_store.safe_filename(classroom.get("name", "classroom") + "-progress")
+    return Response(
+        content=content,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@app.get("/api/faculty/classrooms/{classroom_id}/students/{student_user_id}/report.csv")
+def faculty_student_progress_report(
+    classroom_id: str,
+    student_user_id: int,
+    user: dict = Depends(require_roles("faculty")),
+):
+    content = analytics_store.student_progress_csv(
+        classroom_id, student_user_id, user["id"]
+    )
+    if content is None:
+        raise HTTPException(404, "Student or classroom not found")
+    filename = analytics_store.safe_filename(f"student-{student_user_id}-progress")
+    return Response(
+        content=content,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@app.get("/api/faculty/classrooms/{classroom_id}/activity")
+def faculty_classroom_activity(
+    classroom_id: str,
+    event_limit: int = Query(default=100, ge=1, le=200),
+    attempt_limit: int = Query(default=100, ge=1, le=200),
+    user: dict = Depends(require_roles("faculty")),
+):
+    activity = activity_store.list_faculty_classroom_activity(
+        classroom_id, user["id"], event_limit=event_limit, attempt_limit=attempt_limit
+    )
+    if activity is None:
+        raise HTTPException(404, "Classroom not found")
+    return activity
+
+
+# Phase 5 – classroom academic intelligence, doubts, and faculty support.
+@app.get("/api/classrooms/{classroom_id}/doubts")
+def student_classroom_doubts(
+    classroom_id: str, user: dict = Depends(require_roles("student")),
+):
+    doubts = phase5_store.list_student_doubts(classroom_id, user["id"])
+    if doubts is None:
+        raise HTTPException(404, "Classroom not found")
+    return {"doubts": doubts}
+
+
+@app.post("/api/classrooms/{classroom_id}/doubts", status_code=201)
+def create_student_classroom_doubt(
+    classroom_id: str, req: ClassroomDoubtCreateRequest,
+    user: dict = Depends(require_roles("student")),
+):
+    if req.lecture_id:
+        resources = classroom_content_store.list_student_classroom_resources(user["id"], classroom_id)
+        if resources is None:
+            raise HTTPException(404, "Classroom not found")
+        if not any(str(item.get("lecture_id")) == str(req.lecture_id) for item in resources):
+            raise HTTPException(400, "Choose a lecture shared with this classroom.")
+    try:
+        item = phase5_store.create_doubt(
+            classroom_id, user["id"], req.title, req.body, req.lecture_id
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    if item is None:
+        raise HTTPException(404, "Classroom not found")
+    return item
+
+
+@app.get("/api/faculty/classrooms/{classroom_id}/doubts")
+def faculty_classroom_doubts(
+    classroom_id: str, status: Literal["all", "open", "answered", "resolved"] = "all",
+    user: dict = Depends(require_roles("faculty")),
+):
+    try:
+        doubts = phase5_store.list_faculty_doubts(classroom_id, user["id"], status=status)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    if doubts is None:
+        raise HTTPException(404, "Classroom not found")
+    return {"doubts": doubts}
+
+
+@app.patch("/api/faculty/classrooms/{classroom_id}/doubts/{doubt_id}")
+def respond_to_classroom_doubt(
+    classroom_id: str, doubt_id: str, req: ClassroomDoubtResponseRequest,
+    user: dict = Depends(require_roles("faculty")),
+):
+    try:
+        item = phase5_store.respond_to_doubt(
+            classroom_id, doubt_id, user["id"], req.response, req.status
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    if item is None:
+        raise HTTPException(404, "Doubt or classroom not found")
+    return item
+
+
+@app.get("/api/faculty/classrooms/{classroom_id}/weak-topics")
+def faculty_classroom_weak_topics(
+    classroom_id: str, user: dict = Depends(require_roles("faculty")),
+):
+    report = phase5_store.get_classroom_topic_outcomes(classroom_id, user["id"])
+    if report is None:
+        raise HTTPException(404, "Classroom not found")
+    pending = phase5_store.list_unclassified_quiz_questions(classroom_id, user["id"], limit=1)
+    report["has_pending_classification"] = bool(pending)
+    return report
+
+
+@app.post("/api/faculty/classrooms/{classroom_id}/weak-topics/analyze")
+def analyze_faculty_classroom_weak_topics(
+    classroom_id: str, user: dict = Depends(require_roles("faculty")),
+):
+    classroom = classroom_store.get_faculty_classroom(classroom_id, user["id"])
+    if not classroom:
+        raise HTTPException(404, "Classroom not found")
+    pending = phase5_store.list_unclassified_quiz_questions(classroom_id, user["id"], limit=6)
+    if pending is None:
+        raise HTTPException(404, "Classroom not found")
+    classified_count = 0
+    if pending:
+        try:
+            enforce_model_request_limit(user["id"])
+            from features.weak_topic_analyzer import classify_question_topics
+            classified = classify_question_topics(pending, subject=classroom.get("subject") or "")
+            records = []
+            # The classifier is intentionally bounded to five legacy questions per call.
+            lookup = {item["key"]: item for item in pending[:5]}
+            for item in classified:
+                source = lookup.get(item["key"])
+                if not source:
+                    continue
+                records.append({
+                    "attempt_row_id": source["attempt_row_id"],
+                    "question_index": source["question_index"],
+                    "topic": item["topic"],
+                    "confidence": item["confidence"],
+                })
+            saved = phase5_store.save_question_topic_classifications(
+                classroom_id, user["id"], records
+            )
+            classified_count = int(saved or 0)
+        except HTTPException:
+            raise
+        except Exception as exc:
+            status = 429 if _exception_status_code(exc) == 429 or exc.__class__.__name__ in {"TokenBudgetError", "RequestBudgetError"} else 502
+            raise HTTPException(status, friendly_error(exc))
+    report = phase5_store.get_classroom_topic_outcomes(classroom_id, user["id"])
+    if report is None:
+        raise HTTPException(404, "Classroom not found")
+    report["newly_classified_questions"] = classified_count
+    remaining = phase5_store.list_unclassified_quiz_questions(classroom_id, user["id"], limit=1)
+    report["pending_classification_batch_remaining"] = bool(remaining)
+    report["has_pending_classification"] = bool(remaining)
+    return report
+
+
+@app.post("/api/faculty/classrooms/{classroom_id}/question-papers")
+def generate_faculty_question_paper(
+    classroom_id: str, req: QuestionPaperGenerateRequest,
+    user: dict = Depends(require_roles("faculty")),
+):
+    classroom = classroom_store.get_faculty_classroom(classroom_id, user["id"])
+    if not classroom:
+        raise HTTPException(404, "Classroom not found")
+    resources = classroom_content_store.list_faculty_resources(classroom_id, user["id"])
+    resource = next((item for item in resources if str(item.get("lecture_id")) == str(req.lecture_id)), None)
+    if not resource:
+        raise HTTPException(404, "Select a lecture shared with this classroom")
+    try:
+        lecture = require_owned_lecture_access(req.lecture_id, user)
+        runtime = get_runtime(req.lecture_id)
+        enforce_model_request_limit(user["id"])
+        from features.question_paper_generator import generate_question_paper
+        generated = generate_question_paper(
+            runtime["docs"], title=req.title, difficulty=req.difficulty,
+            question_type=req.question_type, num_questions=req.num_questions,
+            marks_per_question=req.marks_per_question,
+        )
+        paper = phase5_store.save_question_paper(
+            classroom_id, user["id"], req.lecture_id,
+            str(with_title(lecture).get("title") or resource.get("lecture_title") or "Lecture"),
+            req.title, req.difficulty, req.question_type, generated["questions"],
+            instructions=generated.get("instructions", ""),
+        )
+    except HTTPException:
+        raise
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    except Exception as exc:
+        status = 429 if _exception_status_code(exc) == 429 or exc.__class__.__name__ in {"TokenBudgetError", "RequestBudgetError"} else 502
+        raise HTTPException(status, friendly_error(exc))
+    if paper is None:
+        raise HTTPException(404, "Classroom resource not found")
+    paper["instructions"] = generated["instructions"]
+    paper["questions"] = generated["questions"]
+    return paper
+
+
+@app.get("/api/faculty/classrooms/{classroom_id}/question-papers")
+def list_faculty_question_papers(
+    classroom_id: str, user: dict = Depends(require_roles("faculty")),
+):
+    papers = phase5_store.list_question_papers(classroom_id, user["id"])
+    if papers is None:
+        raise HTTPException(404, "Classroom not found")
+    return {"papers": papers}
+
+
+@app.get("/api/faculty/classrooms/{classroom_id}/question-papers/{paper_id}")
+def faculty_question_paper_detail(
+    classroom_id: str, paper_id: str, user: dict = Depends(require_roles("faculty")),
+):
+    paper = phase5_store.get_question_paper(classroom_id, paper_id, user["id"])
+    if paper is None:
+        raise HTTPException(404, "Question paper not found")
+    return paper
+
+
+@app.get("/api/faculty/classrooms/{classroom_id}/interventions")
+def faculty_classroom_interventions(
+    classroom_id: str, user: dict = Depends(require_roles("faculty")),
+):
+    analytics = analytics_store.get_classroom_analytics(classroom_id, user["id"])
+    if analytics is None:
+        raise HTTPException(404, "Classroom not found")
+    topic_report = phase5_store.get_classroom_topic_outcomes(classroom_id, user["id"])
+    if topic_report is None:
+        raise HTTPException(404, "Classroom not found")
+    suggestions = phase5_store.build_faculty_intervention_suggestions(
+        classroom_id, user["id"], analytics, topic_report
+    )
+    if suggestions is None:
+        raise HTTPException(404, "Classroom not found")
+    return {
+        "interventions": suggestions,
+        "notice": "These are review suggestions based on recorded quiz results and shared-classroom activity. They are not diagnoses, attendance records, or proof of disengagement. Faculty should review each case before taking action.",
+    }
+
+
+@app.patch("/api/faculty/classrooms/{classroom_id}/interventions/{student_user_id}/{reason_code:path}")
+def update_faculty_intervention(
+    classroom_id: str, student_user_id: int, reason_code: str,
+    req: FacultyInterventionUpdateRequest,
+    user: dict = Depends(require_roles("faculty")),
+):
+    allowed = phase5_store.build_faculty_intervention_suggestions(
+        classroom_id, user["id"],
+        analytics_store.get_classroom_analytics(classroom_id, user["id"]) or {},
+        phase5_store.get_classroom_topic_outcomes(classroom_id, user["id"]) or {},
+    )
+    if allowed is None:
+        raise HTTPException(404, "Classroom not found")
+    if not any(int(item["student_user_id"]) == int(student_user_id) and item["reason_code"] == reason_code for item in allowed):
+        raise HTTPException(404, "Intervention suggestion not found")
+    try:
+        updated = phase5_store.update_intervention_action(
+            classroom_id, student_user_id, reason_code, user["id"],
+            req.status, req.faculty_note,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    if updated is None:
+        raise HTTPException(404, "Intervention suggestion not found")
+    return updated
 
 
 @app.get("/api/admin/users")
@@ -1712,11 +2448,44 @@ def job_status(job_id: str, user: dict = Depends(STUDENT_OR_ADMIN)):
 # ── Routes: library (My Lectures) ────────────────────────────────────────────
 @app.get("/api/lectures")
 def lectures(user: dict = Depends(STUDENT_OR_ADMIN)):
-    from core.vector_store import list_lectures
+    from core.vector_store import list_lectures, get_lecture
     items = list_lectures()
-    if user["role"] != "admin":
-        items = [l for l in items if lecture_belongs_to_user(l, user)]
-    return [with_title(l) for l in items]
+    if user["role"] == "admin":
+        return [with_title(l) for l in items]
+    owned = [l for l in items if lecture_belongs_to_user(l, user)]
+    if user["role"] != "student":
+        return [with_title(l) for l in owned]
+    result = [with_title(l) for l in owned]
+    seen = {str(item.get("id")) for item in result}
+    shared_by_lecture: dict[str, list[dict]] = {}
+    for resource in classroom_content_store.list_student_shared_resources(user["id"]):
+        lecture_id = str(resource.get("lecture_id") or "")
+        if not lecture_id:
+            continue
+        lecture = get_lecture(lecture_id)
+        if not lecture:
+            continue
+        try:
+            if int(lecture.get("owner_user_id")) != int(resource.get("faculty_user_id")):
+                continue
+        except (TypeError, ValueError):
+            continue
+        shared_by_lecture.setdefault(lecture_id, []).append(resource)
+    for lecture_id, resources in shared_by_lecture.items():
+        if lecture_id in seen:
+            continue
+        lecture = get_lecture(lecture_id)
+        if not lecture:
+            continue
+        item = with_title(lecture)
+        item["is_shared_classroom_resource"] = True
+        item["shared_classrooms"] = [
+            {"id": r["classroom_id"], "name": r["classroom_name"]}
+            for r in resources
+        ]
+        result.append(item)
+    result.sort(key=lambda item: item.get("created_at") or "", reverse=True)
+    return result
 
 
 class RenameRequest(BaseModel):
@@ -1725,7 +2494,7 @@ class RenameRequest(BaseModel):
 
 @app.patch("/api/lectures/{lecture_id}")
 def rename(lecture_id: str, req: RenameRequest, user: dict = Depends(STUDENT_OR_ADMIN)):
-    require_lecture_access(lecture_id, user)
+    require_owned_lecture_access(lecture_id, user)
     title = req.title.strip()
     if os.getenv("VECTOR_STORE_BACKEND", "chroma").strip().lower() == "postgres":
         from core.vector_store import rename_lecture
@@ -1760,7 +2529,7 @@ def _delete_local_lecture_transcript(lecture: dict) -> None:
 def remove(lecture_id: str, user: dict = Depends(STUDENT_OR_ADMIN)):
     from core.vector_store import delete_lecture
 
-    lecture = require_lecture_access(lecture_id, user)
+    lecture = require_owned_lecture_access(lecture_id, user)
     try:
         deleted = delete_lecture(lecture_id)
     except Exception:
@@ -1772,6 +2541,7 @@ def remove(lecture_id: str, user: dict = Depends(STUDENT_OR_ADMIN)):
     if not deleted:
         raise HTTPException(404, "Lecture not found")
 
+    classroom_content_store.remove_resources_for_lecture(lecture_id)
     try:
         from storage.generation_jobs import cancel_generation_jobs_for_lecture
         cancel_generation_jobs_for_lecture(lecture_id)
@@ -1813,6 +2583,7 @@ SESSION_ID_PATTERN = r"^[A-Za-z0-9._:-]+$"
 class ChatRequest(BaseModel):
     question: str = Field(min_length=1, max_length=2000)
     session_id: str = Field(default="default", min_length=1, max_length=64)
+    turn_id: str | None = Field(default=None, max_length=80)
     response_language: Literal["auto", "English", "Hindi", "Hinglish"] = "auto"
     response_style: Literal["balanced", "simple", "exam", "step_by_step"] = "balanced"
     response_length: Literal["concise", "standard", "detailed"] = "standard"
@@ -1831,6 +2602,16 @@ class ChatRequest(BaseModel):
         value = value.strip()
         if not re.fullmatch(SESSION_ID_PATTERN, value):
             raise ValueError("Session ID may contain only letters, numbers, dots, underscores, colons, and hyphens.")
+        return value
+
+    @field_validator("turn_id")
+    @classmethod
+    def validate_turn_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        value = value.strip()
+        if not value or not re.fullmatch(SESSION_ID_PATTERN, value):
+            raise ValueError("Turn ID contains unsupported characters.")
         return value
 
 
@@ -1876,8 +2657,8 @@ def source_payload(docs) -> list[dict]:
 
 @app.post("/api/lectures/{lecture_id}/chat")
 def chat(lecture_id: str, req: ChatRequest, user: dict = Depends(STUDENT_OR_ADMIN)):
-    """Streams newline-delimited JSON: one 'sources' line, many 'token' lines, then 'done'."""
-    require_lecture_access(lecture_id, user)
+    """Stream a lecture-grounded answer and durably save each completed turn."""
+    lecture = require_lecture_access(lecture_id, user)
     enforce_model_request_limit(user["id"])
     engine = get_engine(lecture_id, req.session_id, user["id"])
     try:
@@ -1899,12 +2680,99 @@ def chat(lecture_id: str, req: ChatRequest, user: dict = Depends(STUDENT_OR_ADMI
             for token in stream:
                 parts.append(token)
                 yield json.dumps({"type": "token", "data": token}) + "\n"
-            save("".join(parts))
-            yield json.dumps({"type": "done"}) + "\n"
+            full_answer = "".join(parts)
+            save(full_answer)
+            try:
+                study_history_store.save_chat_turn(
+                    int(user["id"]), str(lecture_id),
+                    str(with_title(lecture).get("title") or "Untitled lecture"),
+                    req.session_id, req.turn_id or uuid.uuid4().hex,
+                    req.question.strip(), full_answer, source_payload(sources),
+                )
+                yield json.dumps({"type": "done", "history_saved": True}) + "\n"
+            except Exception:
+                LOGGER.exception("Chat answer completed but could not be saved to history for user %s", user.get("id"))
+                yield json.dumps({"type": "history_warning", "data": "Your answer is ready, but chat history could not be saved. Please retry after checking your connection."}) + "\n"
+                yield json.dumps({"type": "done", "history_saved": False}) + "\n"
         except Exception as e:
             yield json.dumps({"type": "error", "data": friendly_error(e)}) + "\n"
 
     return StreamingResponse(events(), media_type="application/x-ndjson")
+
+
+@app.get("/api/lectures/{lecture_id}/chat-history")
+def list_chat_history(lecture_id: str, user: dict = Depends(STUDENT_OR_ADMIN)):
+    require_lecture_access(lecture_id, user)
+    return {"conversations": study_history_store.list_chat_conversations(int(user["id"]), str(lecture_id))}
+
+
+@app.get("/api/lectures/{lecture_id}/chat-history/{session_id}")
+def get_chat_history(lecture_id: str, session_id: str, user: dict = Depends(STUDENT_OR_ADMIN)):
+    require_lecture_access(lecture_id, user)
+    if not re.fullmatch(SESSION_ID_PATTERN, str(session_id or "")):
+        raise HTTPException(404, "Chat history not found")
+    if not study_history_store.conversation_exists(int(user["id"]), str(lecture_id), str(session_id)):
+        raise HTTPException(404, "Chat history not found")
+    return {"session_id": session_id, "turns": study_history_store.list_chat_turns(
+        int(user["id"]), str(lecture_id), str(session_id), limit=500
+    )}
+
+
+@app.get("/api/lectures/{lecture_id}/saved-materials")
+def list_saved_materials(
+    lecture_id: str,
+    kind: Literal["summary", "detailed_notes"] = Query(...),
+    user: dict = Depends(STUDENT_OR_ADMIN),
+):
+    require_lecture_access(lecture_id, user)
+    runtime = get_runtime(lecture_id)
+    from storage.generated_content import documents_fingerprint
+    source_hash = documents_fingerprint(runtime["docs"])
+    return {"items": study_history_store.list_study_materials(
+        int(user["id"]), str(lecture_id), kind, current_source_hash=source_hash
+    )}
+
+
+@app.get("/api/lectures/{lecture_id}/saved-materials/{material_id}")
+def get_saved_material(
+    lecture_id: str, material_id: str, user: dict = Depends(STUDENT_OR_ADMIN),
+):
+    require_lecture_access(lecture_id, user)
+    material = study_history_store.get_study_material(int(user["id"]), str(lecture_id), str(material_id))
+    if not material:
+        raise HTTPException(404, "Saved study material not found")
+    return material
+
+
+@app.get("/api/lectures/{lecture_id}/quiz-history")
+def list_quiz_history(lecture_id: str, user: dict = Depends(STUDENT_OR_ADMIN)):
+    require_lecture_access(lecture_id, user)
+    runtime = get_runtime(lecture_id)
+    from storage.generated_content import documents_fingerprint
+    current_source_hash = documents_fingerprint(runtime["docs"])
+    quizzes = activity_store.list_student_quiz_sessions(int(user["id"]), str(lecture_id))
+    for item in quizzes:
+        item["is_current"] = bool(
+            current_source_hash and item.get("source_hash")
+            and str(item["source_hash"]) == current_source_hash
+        )
+        item.pop("source_hash", None)
+    return {"quizzes": quizzes}
+
+
+@app.get("/api/lectures/{lecture_id}/quiz-history/{quiz_id}")
+def get_saved_quiz(lecture_id: str, quiz_id: str, user: dict = Depends(STUDENT_OR_ADMIN)):
+    require_lecture_access(lecture_id, user)
+    session = activity_store.get_quiz_session(str(quiz_id), int(user["id"]), str(lecture_id))
+    if not session:
+        raise HTTPException(404, "Saved quiz not found")
+    safe_questions = [
+        {key: value for key, value in question.items() if key not in {"answer", "explanation"}}
+        for question in session.get("questions", []) if isinstance(question, dict)
+    ]
+    attempts = activity_store.list_student_quiz_attempts(int(user["id"]), str(lecture_id), str(quiz_id))
+    return {"quiz_id": str(quiz_id), "created_at": session.get("created_at"),
+            "questions": safe_questions, "attempts": attempts}
 
 
 @app.post("/api/lectures/{lecture_id}/chat/reset")
@@ -1942,7 +2810,10 @@ def summary(lecture_id: str, refresh: bool = False, user: dict = Depends(STUDENT
     except Exception as e:
         status = 429 if _exception_status_code(e) == 429 or e.__class__.__name__ in {"TokenBudgetError", "RequestBudgetError"} else 429 if e.__class__.__name__ == "GenerationQueueBusy" else 500
         raise HTTPException(status, friendly_error(e))
-    return {"summary": cached_or_generated}
+    lecture = require_lecture_access(lecture_id, user)
+    _record_student_activity(user, lecture_id, "summary_accessed", lecture=lecture)
+    history_saved = _persist_user_study_material(user, lecture_id, lecture, docs, "summary", cached_or_generated)
+    return {"summary": cached_or_generated, "history_saved": history_saved}
 
 
 @app.get("/api/lectures/{lecture_id}/detailed-notes")
@@ -1967,7 +2838,10 @@ def detailed_notes(lecture_id: str, refresh: bool = False, user: dict = Depends(
     except Exception as e:
         status = 429 if _exception_status_code(e) == 429 or e.__class__.__name__ in {"TokenBudgetError", "RequestBudgetError"} else 429 if e.__class__.__name__ == "GenerationQueueBusy" else 500
         raise HTTPException(status, friendly_error(e))
-    return {"detailed_notes": cached_or_generated}
+    lecture = require_lecture_access(lecture_id, user)
+    _record_student_activity(user, lecture_id, "detailed_notes_accessed", lecture=lecture)
+    history_saved = _persist_user_study_material(user, lecture_id, lecture, docs, "detailed_notes", cached_or_generated)
+    return {"detailed_notes": cached_or_generated, "history_saved": history_saved}
 
 
 class QuizRequest(BaseModel):
@@ -1999,7 +2873,52 @@ def quiz(lecture_id: str, req: QuizRequest, user: dict = Depends(STUDENT_OR_ADMI
         raise HTTPException(status, friendly_error(e))
     if not questions:
         raise HTTPException(502, "The quiz couldn't be generated this time. Please try again.")
-    return {"questions": questions}
+    # Keep the legacy synchronous endpoint compatible with the protected quiz
+    # workflow too: answer keys and explanations stay server-side until submit.
+    try:
+        from storage.generated_content import documents_fingerprint
+        session, created = activity_store.create_or_get_quiz_session(
+            f"sync-{uuid.uuid4().hex}", int(user["id"]), lecture_id, questions,
+            source_hash=documents_fingerprint(docs), refresh=req.refresh,
+        )
+    except ValueError as exc:
+        LOGGER.exception("Generated quiz could not be prepared for secure grading")
+        raise HTTPException(502, "The quiz could not be prepared safely. Please generate it again.") from exc
+    if created and user.get("role") == "student":
+        _record_student_activity(
+            user, lecture_id, "quiz_generated",
+            event_key=f"quiz-generated:{session['id']}",
+            lecture=require_lecture_access(lecture_id, user),
+        )
+    saved_session = activity_store.get_quiz_session(
+        str(session["id"]), int(user["id"]), lecture_id
+    ) or {}
+    saved_questions = saved_session.get("questions") or questions
+    safe_questions = [
+        {key: value for key, value in question.items() if key not in {"answer", "explanation"}}
+        for question in saved_questions if isinstance(question, dict)
+    ]
+    return {"questions": safe_questions, "quiz_id": session["id"]}
+
+
+@app.post("/api/lectures/{lecture_id}/quiz/attempts")
+def submit_quiz_attempt(
+    lecture_id: str,
+    req: QuizAttemptSubmitRequest,
+    user: dict = Depends(STUDENT_OR_ADMIN),
+):
+    lecture = require_lecture_access(lecture_id, user)
+    try:
+        return activity_store.save_quiz_attempt(
+            session_id=req.quiz_id,
+            student_user_id=int(user["id"]),
+            lecture_id=lecture_id,
+            submission_id=req.submission_id,
+            answers=req.answers,
+            lecture_title=str(with_title(lecture).get("title") or ""),
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
 
 
 class GenerationStartRequest(BaseModel):
@@ -2080,12 +2999,77 @@ def generation_job_status(
         partial_full = get_generation_checkpoint(job_id, "partial-output") or ""
     partial_reset = partial_after > len(partial_full)
     partial_delta = partial_full if partial_reset else partial_full[partial_after:]
+    result = job.get("result")
+    if job.get("status") == "done" and isinstance(result, dict):
+        job_type = str(job.get("job_type") or "")
+        lecture_id = str(job.get("lecture_id") or "")
+        if job_type in {"summary", "detailed_notes"} and user.get("role") == "student":
+            event_type = "summary_accessed" if job_type == "summary" else "detailed_notes_accessed"
+            lecture = None
+            try:
+                from core.vector_store import get_lecture
+                lecture = get_lecture(lecture_id)
+            except Exception:
+                LOGGER.debug("Could not load lecture title for activity event", exc_info=True)
+            _record_student_activity(
+                user, lecture_id, event_type,
+                event_key=f"generation-job:{job['job_id']}:{event_type}",
+                lecture=lecture,
+            )
+        elif job_type.startswith("quiz_") and isinstance(result.get("questions"), list):
+            try:
+                session_id = str(result.get("quiz_id") or "")
+                session_owner_id = int(job["owner_user_id"])
+                session = activity_store.get_quiz_session(
+                    session_id, session_owner_id, lecture_id
+                ) if session_id else None
+                if session is None:
+                    # Backward compatibility for generation jobs completed by
+                    # an older worker before the durable-quiz migration.
+                    legacy_source_hash = str(result.get("source_hash") or "")
+                    if not legacy_source_hash:
+                        try:
+                            from storage.generated_content import documents_fingerprint
+                            legacy_source_hash = documents_fingerprint(get_runtime(lecture_id)["docs"])
+                        except Exception:
+                            LOGGER.debug("Could not fingerprint lecture for legacy quiz session", exc_info=True)
+                    session, _created = activity_store.create_or_get_quiz_session(
+                        str(job["job_id"]), session_owner_id, lecture_id, result["questions"],
+                        source_hash=legacy_source_hash,
+                        refresh=bool((job.get("request") or {}).get("refresh")),
+                    )
+                    session = activity_store.get_quiz_session(
+                        str(session["id"]), session_owner_id, lecture_id
+                    ) or session
+                if user.get("role") == "student":
+                    lecture = None
+                    try:
+                        from core.vector_store import get_lecture
+                        lecture = get_lecture(lecture_id)
+                    except Exception:
+                        LOGGER.debug("Could not load lecture title for quiz activity", exc_info=True)
+                    _record_student_activity(
+                        user, lecture_id, "quiz_generated",
+                        event_key=f"quiz-generated:{session['id']}",
+                        lecture=lecture,
+                    )
+                # The answer key and explanations remain in the private quiz
+                # session. The generation-job result contains safe questions only.
+                stored_questions = session.get("questions") or result["questions"]
+                safe_questions = [
+                    {key: value for key, value in question.items() if key not in {"answer", "explanation"}}
+                    for question in stored_questions if isinstance(question, dict)
+                ]
+                result = {"questions": safe_questions, "quiz_id": session["id"]}
+            except Exception:
+                LOGGER.exception("Could not prepare a secure quiz session for job %s", job.get("job_id"))
+                raise HTTPException(500, "The quiz could not be prepared for score tracking. Please generate it again.")
     return {
         "job_id": job["job_id"],
         "status": job["status"],
         "stage": job["stage"],
         "progress": int(job.get("progress") or 0),
-        "result": job.get("result"),
+        "result": result,
         "error": job.get("error"),
         "attempts": int(job.get("attempts") or 0),
         "partial_delta": partial_delta,

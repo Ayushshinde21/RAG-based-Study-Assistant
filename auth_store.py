@@ -211,6 +211,20 @@ def init_auth_db() -> None:
                     "UPDATE users SET role='admin',password_hash=?,is_active=? WHERE id=?",
                     (hash_password(password), True, existing["id"]),
                 )
+    # Phase 1 and Phase 2 classroom tables are additive and share the auth DB.
+    # Existing user/session records and lecture/vector data are not rewritten.
+    from storage.classrooms import init_classroom_db
+    from storage.classroom_content import init_classroom_content_db
+    from storage.activity import init_activity_db
+    from storage.phase5 import init_phase5_db
+    from storage.study_history import init_study_history_db
+    init_classroom_db()
+    init_classroom_content_db()
+    init_activity_db()
+    # Phase 5 and saved-study-history tables are additive and do not rewrite
+    # existing user, lecture, activity, or RAG records.
+    init_phase5_db()
+    init_study_history_db()
 
 
 def hash_password(password: str) -> str:
@@ -338,6 +352,24 @@ def revoke_session(token: str | None) -> None:
         conn.execute("DELETE FROM sessions WHERE token_hash=?", (token_hash,))
 
 
+def update_display_name(user_id: int, display_name: str) -> dict[str, Any] | None:
+    """Update only the signed-in user's public display name."""
+    if not isinstance(display_name, str):
+        raise ValueError("Display name must be text.")
+    display_name = display_name.strip()
+    if not display_name or len(display_name) > 100:
+        raise ValueError("Display name must be between 1 and 100 characters.")
+    with _connection() as conn:
+        cur = conn.execute(
+            "UPDATE users SET display_name=? WHERE id=? AND is_active=?",
+            (display_name, int(user_id), True),
+        )
+        if not cur.rowcount:
+            return None
+        row = conn.execute("SELECT * FROM users WHERE id=?", (int(user_id),)).fetchone()
+        return public_user(row) if row is not None else None
+
+
 def list_users() -> list[dict[str, Any]]:
     with _connection() as conn:
         rows = conn.execute("SELECT * FROM users ORDER BY created_at DESC").fetchall()
@@ -352,6 +384,13 @@ def set_user_active(user_id: int, is_active: bool) -> bool:
                 conn.execute("DELETE FROM sessions WHERE user_id=?", (user_id,))
             return True
         return False
+
+
+def delete_user(user_id: int) -> bool:
+    """Delete a newly-created user when optional registration enrollment fails."""
+    with _connection() as conn:
+        cur = conn.execute("DELETE FROM users WHERE id=?", (int(user_id),))
+        return cur.rowcount > 0
 
 
 def create_farm(owner_user_id: int, data: dict[str, Any]) -> dict[str, Any]:
