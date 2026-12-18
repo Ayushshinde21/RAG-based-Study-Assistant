@@ -71,9 +71,11 @@ async def lifespan(_app):
     # On Cloud Run (WARMUP=1) load every model before the first request.
     if os.getenv("WARMUP") == "1":
         import utils.transcriber  # noqa: F401
-        import core.reranker      # noqa: F401
+        from core.reranker import warmup as warmup_reranker
         from core.vector_store import get_embeddings
         get_embeddings()
+        if os.getenv("RERANKER_WARMUP", "0") == "1":
+            warmup_reranker()
     stop_event = threading.Event()
     workers: list[threading.Thread] = []
     worker_enabled = os.getenv("GENERATION_JOB_WORKER_ENABLED", "1") == "1"
@@ -1013,7 +1015,14 @@ def get_runtime(lecture_id: str) -> dict:
         if rt:
             RUNTIME.move_to_end(lecture_id)
             return rt
-    from core.vector_store import get_lecture, load_vector_store, get_all_docs_from_store, get_dense_retriever
+    from core.vector_store import (
+        VECTOR_DIMENSIONS,
+        embedding_model_for_documents,
+        get_lecture,
+        load_vector_store,
+        get_all_docs_from_store,
+        get_dense_retriever,
+    )
     from core.bm25_index import build_bm25_retriever
 
     lecture = get_lecture(lecture_id)
@@ -1026,14 +1035,38 @@ def get_runtime(lecture_id: str) -> dict:
                 RUNTIME.move_to_end(lecture_id)
                 return rt
         try:
+            # First read stored passages without querying the vector index. Their
+            # metadata identifies the embedding model used at indexing time, so
+            # old English-only indexes remain searchable after multilingual rollout.
             vs = load_vector_store(
                 lecture["collection_name"],
                 owner_user_id=lecture.get("owner_user_id"),
+                inspection_only=True,
             )
             docs = get_all_docs_from_store(vs)
             if not docs:
                 raise RuntimeError("The saved index for this lecture is empty or missing.")
-            rt = {"docs": docs, "dense": get_dense_retriever(vs, k=10), "bm25": build_bm25_retriever(docs, k=10)}
+            index_embedding_model = embedding_model_for_documents(docs)
+            index_dimensions = {
+                int((doc.metadata or {}).get("embedding_dimensions", VECTOR_DIMENSIONS))
+                for doc in docs
+                if (doc.metadata or {}).get("embedding_dimensions") is not None
+            }
+            if index_dimensions and index_dimensions != {VECTOR_DIMENSIONS}:
+                raise RuntimeError(
+                    "This lecture was indexed with a different embedding dimension. "
+                    "Re-index the lecture with the configured VECTOR_DIMENSIONS before retrieval."
+                )
+            vs = load_vector_store(
+                lecture["collection_name"],
+                owner_user_id=lecture.get("owner_user_id"),
+                embedding_model=index_embedding_model,
+            )
+            rt = {
+                "docs": docs,
+                "dense": get_dense_retriever(vs, k=10),
+                "bm25": build_bm25_retriever(docs, k=10),
+            }
         except HTTPException:
             raise
         except Exception as e:
@@ -1076,7 +1109,7 @@ def get_engine(lecture_id: str, session_id: str, user_id: int):
 
 # ── Processing pipeline (process_uploaded_file from app.py, minus Streamlit) ─
 STEPS = ["Extracting audio", "Transcribing lecture", "Chunking transcript",
-         "Building search index", "Warming up reranker", "Saving to library"]
+         "Building search index", "Preparing retrieval components", "Saving to library"]
 
 
 def set_step(job: dict, i: int):
@@ -1220,7 +1253,8 @@ def run_job(
             bm25 = build_bm25_retriever(docs, k=10)
 
             set_step(job, 4)
-            import core.reranker  # noqa: F401  (import loads the model)
+            # The reranker now loads lazily on the first chat request; avoid
+            # paying its memory/cold-start cost during lecture ingestion.
 
             set_step(job, 5)
             fallback_source = audio_path or source

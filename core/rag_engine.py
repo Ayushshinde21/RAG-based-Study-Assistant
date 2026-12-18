@@ -24,6 +24,26 @@ def get_memory():
     return ChatMessageHistory()
 
 
+NOT_FOUND_ANSWER = "I could not find this in the lecture."
+
+
+def _memory_messages(memory, use_memory: bool):
+    return memory.messages[-MEMORY_WINDOW:] if use_memory else []
+
+
+def _format_chat_history(messages) -> str:
+    lines = []
+    for message in messages:
+        role = "Student" if getattr(message, "type", "") == "human" else "Assistant"
+        lines.append(f"{role}: {getattr(message, 'content', '')}")
+    return "\n".join(lines)
+
+
+def _retrieval_query(query: str, messages) -> str:
+    from core.query_rewriter import rewrite_follow_up_query
+    return rewrite_follow_up_query(query, messages)
+
+
 # ── Prompt ────────────────────────────────────────────────────────────────────
 
 def build_prompt(query: str, context_docs: list[Document],
@@ -190,42 +210,49 @@ class RAGEngine:
 
         print(f"\n💬 Question: {query}")
 
-        # Step 1 — Hybrid retrieval (top 10)
+        # Read prior turns before retrieval so follow-up references can be
+        # contextualized. The student's original question remains unchanged
+        # for answer generation and conversation persistence.
+        messages = _memory_messages(self.memory, use_memory)
+        retrieval_query = _retrieval_query(query, messages)
+
+        # Step 1 — Hybrid retrieval (top 10), using the contextualized query.
         retrieved = hybrid_retrieve(
-            query,
+            retrieval_query,
             self.dense_retriever,
             self.bm25_retriever,
-            top_n=10
+            top_n=10,
         )
 
-        # Step 2 — Rerank (top 5)
-        reranked = rerank(query, retrieved, top_n=5)
+        # Step 2 — Multilingual reranking (top 5).
+        reranked = rerank(retrieval_query, retrieved, top_n=5)
+        chat_history = _format_chat_history(messages)
 
-        # Step 3 — Get chat history
-        chat_history = ""
-        if use_memory:
-            messages = self.memory.messages[-MEMORY_WINDOW:]
-            for msg in messages:
-                role = "Student" if msg.type == "human" else "Assistant"
-                chat_history += f"{role}: {msg.content}\n"
+        # A genuinely empty/filtered retrieval must not be sent to the LLM.
+        if not reranked:
+            answer = NOT_FOUND_ANSWER
+            if use_memory:
+                self.memory.add_user_message(query)
+                self.memory.add_ai_message(answer)
+            return answer, []
 
-        # Step 4 — Build prompt
+        # Step 3 — Build prompt with the original question and conversation.
         prompt = build_token_bounded_prompt(query, reranked, chat_history)
 
-        # Step 5 — Generate answer (with retry)
+        # Step 4 — Generate answer (with retry).
         print("🤖 Generating answer...")
         response = self._invoke_with_retry(prompt)
         from core.llm import response_text
         answer = response_text(response)
         if not answer:
-            raise RuntimeError("Groq returned an empty answer. Please try again.")
+            raise RuntimeError("The language model returned an empty answer. Please try again.")
 
-        # Step 6 — Save to memory
+        # Step 5 — Save to memory.
         if use_memory:
             self.memory.add_user_message(query)
             self.memory.add_ai_message(answer)
 
-        print(f"✅ Answer generated!")
+        print("✅ Answer generated!")
         return answer, reranked
 
     def answer(self, query: str) -> str:
@@ -245,17 +272,26 @@ class RAGEngine:
         from core.hybrid_retriever import hybrid_retrieve
         from core.reranker import rerank
 
+        messages = _memory_messages(self.memory, use_memory)
+        retrieval_query = _retrieval_query(query, messages)
         retrieval_started = time.perf_counter()
-        retrieved = hybrid_retrieve(query, self.dense_retriever, self.bm25_retriever, top_n=10)
-        reranked = rerank(query, retrieved, top_n=5)
+        retrieved = hybrid_retrieve(
+            retrieval_query, self.dense_retriever, self.bm25_retriever, top_n=10
+        )
+        reranked = rerank(retrieval_query, retrieved, top_n=5)
         retrieval_seconds = time.perf_counter() - retrieval_started
+        chat_history = _format_chat_history(messages)
 
-        chat_history = ""
-        if use_memory:
-            messages = self.memory.messages[-MEMORY_WINDOW:]
-            for msg in messages:
-                role = "Student" if msg.type == "human" else "Assistant"
-                chat_history += f"{role}: {msg.content}\n"
+        if not reranked:
+            def not_found_generator():
+                yield NOT_FOUND_ANSWER
+
+            def save_not_found(full_answer: str):
+                if use_memory:
+                    self.memory.add_user_message(query)
+                    self.memory.add_ai_message(full_answer)
+
+            return not_found_generator(), [], save_not_found
 
         prompt = build_token_bounded_prompt(query, reranked, chat_history, preferences)
         prompt_ready_seconds = time.perf_counter()

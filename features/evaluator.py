@@ -10,7 +10,6 @@ from ragas.metrics import (
 from ragas.llms import LangchainLLMWrapper
 from ragas.embeddings import LangchainEmbeddingsWrapper
 from langchain_groq import ChatGroq
-from langchain_huggingface import HuggingFaceEmbeddings
 
 import numpy as np
 
@@ -36,10 +35,11 @@ def evaluate_rag(
         temperature=0.0,
         max_retries=2,
     )
-    embeddings = HuggingFaceEmbeddings(
-        model_name="all-MiniLM-L6-v2",
-        model_kwargs={"device": "cpu"}
-    )
+    # Match the configured multilingual embedding model used by the current
+    # retrieval setup rather than silently evaluating Hindi/Hinglish with an
+    # English-only embedder.
+    from core.vector_store import get_embeddings
+    embeddings = get_embeddings()
 
     ragas_llm        = LangchainLLMWrapper(groq_llm)
     ragas_embeddings = LangchainEmbeddingsWrapper(embeddings)

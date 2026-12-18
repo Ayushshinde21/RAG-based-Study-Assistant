@@ -66,8 +66,17 @@ def _base_metadata(source: str, chunk_id: int, method: str) -> dict:
     return metadata
 
 
-def chunk_fixed(text: str, source: str = "unknown",
-                chunk_size: int = 500, overlap: int = 50) -> list[Document]:
+def chunk_fixed(
+    text: str,
+    source: str = "unknown",
+    chunk_size: int | None = None,
+    overlap: int | None = None,
+) -> list[Document]:
+    chunk_size = max(200, int(chunk_size if chunk_size is not None else os.getenv("FIXED_CHUNK_SIZE", "900")))
+    overlap = max(0, int(overlap if overlap is not None else os.getenv("FIXED_CHUNK_OVERLAP", "120")))
+    if overlap >= chunk_size:
+        raise ValueError("FIXED_CHUNK_OVERLAP must be smaller than FIXED_CHUNK_SIZE.")
+
     splitter = RecursiveCharacterTextSplitter(
         chunk_size=chunk_size,
         chunk_overlap=overlap,
@@ -86,6 +95,8 @@ def chunk_fixed(text: str, source: str = "unknown",
                 continue
 
             metadata = _base_metadata(source, len(docs), "fixed")
+            metadata["chunk_size"] = chunk_size
+            metadata["chunk_overlap"] = overlap
             if location_type == "page":
                 metadata["page_number"] = location_number
             elif location_type == "slide":
