@@ -3,7 +3,7 @@ import unittest
 
 from langchain_core.documents import Document
 
-from core.hybrid_retriever import reciprocal_rank_fusion
+from core.hybrid_retriever import hybrid_retrieve, reciprocal_rank_fusion
 from core.vector_store import build_vector_store
 
 
@@ -42,6 +42,34 @@ class TestReciprocalRankFusion(unittest.TestCase):
 
     def test_empty_inputs(self):
         self.assertEqual(reciprocal_rank_fusion([], []), [])
+
+    def test_weighted_fusion_can_prefer_keyword_rankings(self):
+        dense = [doc("dense first"), doc("dense second")]
+        bm25 = [doc("keyword first"), doc("keyword second")]
+        merged = reciprocal_rank_fusion(
+            dense, bm25, dense_weight=0.0, bm25_weight=2.0
+        )
+        self.assertEqual(merged[0].page_content, "keyword first")
+
+    def test_retrieval_fails_open_when_one_channel_fails(self):
+        class GoodRetriever:
+            def invoke(self, query):
+                return [doc("keyword result")]
+
+        class BrokenRetriever:
+            def invoke(self, query):
+                raise RuntimeError("temporary dense failure")
+
+        results = hybrid_retrieve("query", BrokenRetriever(), GoodRetriever(), top_n=5)
+        self.assertEqual([item.page_content for item in results], ["keyword result"])
+
+    def test_retrieval_raises_only_when_both_channels_fail(self):
+        class BrokenRetriever:
+            def invoke(self, query):
+                raise RuntimeError("retriever unavailable")
+
+        with self.assertRaises(RuntimeError):
+            hybrid_retrieve("query", BrokenRetriever(), BrokenRetriever(), top_n=5)
 
 
 class TestVectorStoreSignature(unittest.TestCase):

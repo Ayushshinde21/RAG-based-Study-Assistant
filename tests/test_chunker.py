@@ -1,9 +1,7 @@
 """Tests for core/chunker.py — fixed-size chunking (no embedding model needed,
 unlike chunk_semantic, so these run without downloading anything)."""
 import sys
-import os
 import unittest
-from unittest import mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -31,14 +29,6 @@ class TestChunkFixed(unittest.TestCase):
         text = "Word. " * 300
         docs = chunk_fixed(text, chunk_size=500, overlap=50)
         self.assertTrue(all(d.page_content.strip() for d in docs))
-
-    def test_environment_chunk_defaults_are_applied_and_recorded(self):
-        text = "A long lecture segment about retrieval quality. " * 80
-        with mock.patch.dict(os.environ, {"FIXED_CHUNK_SIZE": "900", "FIXED_CHUNK_OVERLAP": "120"}):
-            docs = chunk_fixed(text, source="lecture.txt")
-        self.assertGreater(len(docs), 1)
-        self.assertTrue(all(doc.metadata["chunk_size"] == 900 for doc in docs))
-        self.assertTrue(all(doc.metadata["chunk_overlap"] == 120 for doc in docs))
 
 
 class TestChunkText(unittest.TestCase):

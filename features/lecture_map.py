@@ -7,7 +7,7 @@ import time
 from core.llm import get_task_llm, invoke_with_retry, prompt_fits_token_budget, response_text
 from features.chunk_selector import select_detailed_notes_chunks
 
-LECTURE_MAP_VERSION = "shared-lecture-evidence-map-v1-top50"
+LECTURE_MAP_VERSION = "shared-lecture-evidence-map-v3-validated-evidence-ids"
 
 
 def _bounded_int(name: str, default: int, minimum: int, maximum: int) -> int:
@@ -80,12 +80,14 @@ def build_lecture_map(
     )
     max_chars = _bounded_int("GEMINI_MAP_MAX_INPUT_CHARS", 200_000, 20_000, 800_000)
     context_parts = []
+    valid_evidence_ids = set()
     current_chars = 0
     for index, doc in enumerate(selected, start=1):
         body = (doc.page_content or "").strip()
         if not body:
             continue
         part = f"[{_source_label(doc, index)}]\n{body}"
+        valid_evidence_ids.add(f"Evidence {index:03d}")
         current_chars += len(part) + 2
         if current_chars > max_chars:
             raise ValueError(
@@ -144,6 +146,8 @@ Keep the map sufficiently detailed for downstream notes. Avoid generic introduct
     )).strip()
     if not mapped:
         raise RuntimeError("The AI returned an empty shared lecture evidence map.")
+    from features.source_traceability import validate_evidence_references
+    mapped = validate_evidence_references(mapped, "\n".join(f"[{item}]" for item in valid_evidence_ids))
     print(
         f"[PERF] Shared lecture map: selected={len(selected)}/{len(docs)}, "
         f"input_chars={current_chars}, output_chars={len(mapped)}, "

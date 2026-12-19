@@ -1,9 +1,8 @@
-"""Lazy, configurable multilingual cross-encoder reranking."""
+"""Lazy, configurable CrossEncoder reranking with fail-open behavior."""
 
 from __future__ import annotations
 
 import logging
-import math
 import os
 import threading
 from typing import Any
@@ -11,93 +10,117 @@ from typing import Any
 from langchain_core.documents import Document
 
 LOGGER = logging.getLogger(__name__)
-DEFAULT_RERANKER_MODEL = "BAAI/bge-reranker-v2-m3"
-_model: Any | None = None
-_model_name: str | None = None
-_model_lock = threading.Lock()
+_MODEL = None
+_MODEL_LOAD_FAILED = False
+_MODEL_LOCK = threading.Lock()
 
 
-def _configured_threshold() -> float | None:
-    raw_value = os.getenv("RERANKER_MIN_SCORE", "").strip()
-    if not raw_value:
-        return None
-    try:
-        threshold = float(raw_value)
-        if not math.isfinite(threshold):
-            raise ValueError
-        return threshold
-    except ValueError as exc:
-        raise ValueError("RERANKER_MIN_SCORE must be a finite number or empty to disable the threshold.") from exc
+def _enabled() -> bool:
+    return os.getenv("RERANKER_ENABLED", "1").strip().lower() not in {"0", "false", "no", "off"}
 
 
 def _get_model():
-    global _model, _model_name
-    model_name = (os.getenv("RERANKER_MODEL") or DEFAULT_RERANKER_MODEL).strip()
-    if not model_name:
-        raise ValueError("RERANKER_MODEL cannot be empty.")
-    if _model is not None and _model_name == model_name:
-        return _model
+    global _MODEL, _MODEL_LOAD_FAILED
+    if not _enabled() or _MODEL_LOAD_FAILED:
+        return None
+    if _MODEL is None:
+        with _MODEL_LOCK:
+            if _MODEL is None and not _MODEL_LOAD_FAILED:
+                try:
+                    from sentence_transformers import CrossEncoder
 
-    with _model_lock:
-        if _model is not None and _model_name == model_name:
-            return _model
-        from sentence_transformers import CrossEncoder
-
-        device = (os.getenv("RERANKER_DEVICE") or os.getenv("EMBEDDING_DEVICE") or "cpu").strip()
-        max_length = max(64, min(2048, int(os.getenv("RERANKER_MAX_LENGTH", "512"))))
-        loaded = CrossEncoder(model_name, device=device, max_length=max_length)
-        _model = loaded
-        _model_name = model_name
-        LOGGER.info("Loaded reranker model %s on %s", model_name, device)
-        return _model
-
-
-def warmup() -> None:
-    """Explicitly load the reranker when deployment warmup is requested."""
-    _get_model()
+                    model_name = os.getenv(
+                        "RERANKER_MODEL", "cross-encoder/ms-marco-MiniLM-L-6-v2"
+                    ).strip()
+                    device = os.getenv("RERANKER_DEVICE", "cpu").strip() or "cpu"
+                    _MODEL = CrossEncoder(model_name, device=device)
+                    LOGGER.info("Loaded RAG reranker model %s on %s", model_name, device)
+                except Exception:
+                    # A failed model load is sticky for this process. Retrieval
+                    # remains usable through hybrid RRF; restart after fixing the
+                    # model/dependency configuration to retry initialization.
+                    _MODEL_LOAD_FAILED = True
+                    LOGGER.exception("Could not load the RAG reranker; disabling it for this process")
+                    raise
+    return _MODEL
 
 
-def rerank(
+def _configured_min_score() -> float | None:
+    raw = os.getenv("RERANKER_MIN_SCORE", "").strip()
+    if not raw:
+        return None
+    try:
+        return float(raw)
+    except ValueError:
+        LOGGER.warning("Ignoring invalid RERANKER_MIN_SCORE=%r", raw)
+        return None
+
+
+def _score_value(value: Any) -> float:
+    if hasattr(value, "item"):
+        value = value.item()
+    if isinstance(value, (list, tuple)):
+        value = value[0] if value else 0.0
+    return float(value)
+
+
+def rerank_with_scores(
     query: str,
     docs: list[Document],
     top_n: int = 5,
-    min_score: float | None = None,
-) -> list[Document]:
-    """Score query-document pairs, sort them, and optionally apply a cutoff.
+) -> list[tuple[float | None, Document]]:
+    """Return score/document pairs; preserve candidate order if the model fails.
 
-    Thresholding is configurable because cross-encoder score distributions vary
-    by model. Leave RERANKER_MIN_SCORE empty until it has been calibrated on the
-    project's multilingual/unanswerable evaluation set.
+    ``RERANKER_MIN_SCORE`` is intentionally opt-in. CrossEncoder score scales
+    differ by model and must be calibrated on real lecture questions before a
+    production cutoff is enabled.
     """
-    if not docs:
+    docs = list(docs or [])
+    if not docs or top_n <= 0:
         return []
-    if not str(query or "").strip():
-        return []
+    fallback = [(None, doc) for doc in docs[:top_n]]
 
-    model = _get_model()
-    pairs = [(query, doc.page_content) for doc in docs]
-    raw_scores = model.predict(pairs, show_progress_bar=False)
-    scores = [float(score.item() if hasattr(score, "item") else score) for score in raw_scores]
+    try:
+        model = _get_model()
+        if model is None:
+            return fallback
+        pairs = [(query, doc.page_content or "") for doc in docs]
+        batch_size_raw = os.getenv("RERANKER_BATCH_SIZE", "16")
+        try:
+            batch_size = max(1, min(64, int(batch_size_raw)))
+        except (TypeError, ValueError):
+            batch_size = 16
+        try:
+            scores = model.predict(pairs, batch_size=batch_size, show_progress_bar=False)
+        except TypeError:
+            scores = model.predict(pairs)
+        scored = [(_score_value(score), doc) for score, doc in zip(scores, docs)]
+        scored.sort(key=lambda item: item[0], reverse=True)
 
-    scored_docs = sorted(
-        zip(scores, docs),
-        key=lambda item: item[0],
-        reverse=True,
-    )
+        minimum = _configured_min_score()
+        if minimum is not None:
+            scored = [item for item in scored if item[0] >= minimum]
+        return scored[:top_n]
+    except Exception as exc:
+        LOGGER.warning("Reranker unavailable; preserving hybrid RRF order: %s", exc)
+        return fallback
 
-    threshold = _configured_threshold() if min_score is None else min_score
-    if threshold is not None:
-        scored_docs = [item for item in scored_docs if item[0] >= float(threshold)]
 
-    selected = scored_docs[: max(0, int(top_n))]
-    result: list[Document] = []
-    for score, doc in selected:
-        doc.metadata = dict(doc.metadata or {})
-        doc.metadata["reranker_score"] = score
-        result.append(doc)
+def rerank(query: str, docs: list[Document], top_n: int = 5) -> list[Document]:
+    """Compatibility wrapper returning only ranked documents."""
+    return [doc for _, doc in rerank_with_scores(query, docs, top_n=top_n)]
 
-    LOGGER.info(
-        "Reranked %d candidates to %d results (threshold=%s)",
-        len(docs), len(result), threshold,
-    )
-    return result
+
+def warmup_reranker() -> bool:
+    """Explicitly load and warm the reranker without making indexing depend on it."""
+    try:
+        model = _get_model()
+        if model is None:
+            return False
+        model.predict([("lecture retrieval", "A lecture passage about retrieval.")])
+        return True
+    except Exception:
+        # A bad model cache/device should not stop lecture indexing; chat falls
+        # back to the RRF candidate order and logs the failure when reranking.
+        LOGGER.exception("Reranker warmup failed")
+        return False

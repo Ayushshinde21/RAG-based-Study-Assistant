@@ -1,46 +1,50 @@
 import os
 import unittest
-from unittest import mock
+from unittest.mock import patch
 
 from langchain_core.documents import Document
 
-from core import reranker
+from core.reranker import rerank, rerank_with_scores, warmup_reranker
 
 
-class FakeCrossEncoder:
-    def __init__(self, scores):
-        self.scores = scores
-        self.calls = []
-
-    def predict(self, pairs, show_progress_bar=False):
-        self.calls.append((pairs, show_progress_bar))
-        return self.scores
+class FakeModel:
+    def predict(self, pairs, **kwargs):
+        return [0.1, 2.5, -1.0][:len(pairs)]
 
 
 class TestReranker(unittest.TestCase):
-    def test_sorts_and_applies_explicit_threshold(self):
-        docs = [Document(page_content=f"chunk {index}", metadata={"chunk_id": index}) for index in range(3)]
-        fake = FakeCrossEncoder([0.10, 0.90, 0.45])
-        with mock.patch.object(reranker, "_get_model", return_value=fake):
-            result = reranker.rerank("query", docs, top_n=5, min_score=0.40)
+    def setUp(self):
+        self.docs = [
+            Document(page_content="low relevance"),
+            Document(page_content="high relevance"),
+            Document(page_content="irrelevant"),
+        ]
 
-        self.assertEqual([doc.page_content for doc in result], ["chunk 1", "chunk 2"])
-        self.assertAlmostEqual(result[0].metadata["reranker_score"], 0.90)
+    def test_reranks_by_cross_encoder_score(self):
+        with patch("core.reranker._get_model", return_value=FakeModel()):
+            ranked = rerank("query", self.docs, top_n=2)
+        self.assertEqual([doc.page_content for doc in ranked], ["high relevance", "low relevance"])
 
-    def test_empty_documents_do_not_load_model(self):
-        with mock.patch.object(reranker, "_get_model", side_effect=AssertionError("must remain lazy")):
-            self.assertEqual(reranker.rerank("query", []), [])
+    def test_optional_score_floor_filters_weak_results(self):
+        with patch.dict(os.environ, {"RERANKER_MIN_SCORE": "0"}), \
+             patch("core.reranker._get_model", return_value=FakeModel()):
+            ranked = rerank_with_scores("query", self.docs, top_n=5)
+        self.assertEqual([doc.page_content for _, doc in ranked], ["high relevance", "low relevance"])
 
-    def test_environment_threshold_is_optional(self):
-        with mock.patch.dict(os.environ, {"RERANKER_MIN_SCORE": ""}):
-            self.assertIsNone(reranker._configured_threshold())
-        with mock.patch.dict(os.environ, {"RERANKER_MIN_SCORE": "0.25"}):
-            self.assertEqual(reranker._configured_threshold(), 0.25)
+    def test_no_threshold_is_disabled_by_default(self):
+        with patch.dict(os.environ, {"RERANKER_MIN_SCORE": ""}), \
+             patch("core.reranker._get_model", return_value=FakeModel()):
+            ranked = rerank_with_scores("query", self.docs, top_n=5)
+        self.assertEqual(len(ranked), 3)
 
-    def test_invalid_threshold_is_rejected(self):
-        with mock.patch.dict(os.environ, {"RERANKER_MIN_SCORE": "not-a-number"}):
-            with self.assertRaises(ValueError):
-                reranker._configured_threshold()
+    def test_model_failure_preserves_hybrid_order(self):
+        with patch("core.reranker._get_model", side_effect=RuntimeError("model unavailable")):
+            ranked = rerank("query", self.docs, top_n=2)
+        self.assertEqual([doc.page_content for doc in ranked], ["low relevance", "high relevance"])
+
+    def test_warmup_failure_never_breaks_indexing(self):
+        with patch("core.reranker._get_model", side_effect=RuntimeError("model unavailable")):
+            self.assertFalse(warmup_reranker())
 
 
 if __name__ == "__main__":

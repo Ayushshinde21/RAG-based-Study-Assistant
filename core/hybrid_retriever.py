@@ -1,8 +1,17 @@
+"""Resilient dense + BM25 retrieval with weighted Reciprocal Rank Fusion."""
+
+from __future__ import annotations
+
+import logging
+import os
+import re
+import unicodedata
 from concurrent.futures import ThreadPoolExecutor
+from typing import Any
 
 from langchain_core.documents import Document
-from langchain_community.retrievers import BM25Retriever
-from langchain_chroma import Chroma
+
+LOGGER = logging.getLogger(__name__)
 
 
 def _document_identity(doc: Document) -> tuple:
@@ -19,63 +28,136 @@ def _document_identity(doc: Document) -> tuple:
     )
 
 
+def _deduplication_identity(doc: Document) -> tuple:
+    """Collapse exact duplicate text within one source while preserving provenance."""
+    metadata = doc.metadata or {}
+    source = metadata.get("document_id") or metadata.get("filename") or metadata.get("source")
+    location = (
+        metadata.get("page_number"),
+        metadata.get("slide_number"),
+        metadata.get("start_time_str"),
+    )
+    text = unicodedata.normalize("NFKC", str(doc.page_content or ""))
+    text = re.sub(r"\s+", " ", text).strip().casefold()
+    return source, location, text
+
+
+def _deduplicate_documents(docs: list[Document]) -> list[Document]:
+    seen: set[tuple] = set()
+    result: list[Document] = []
+    for doc in docs:
+        key = _deduplication_identity(doc)
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append(doc)
+    return result
+
+
 def reciprocal_rank_fusion(
     dense_results: list[Document],
     bm25_results: list[Document],
-    k: int = 60
+    k: int = 60,
+    *,
+    dense_weight: float = 1.0,
+    bm25_weight: float = 1.0,
 ) -> list[Document]:
-    """
-    Combine dense + BM25 results using Reciprocal Rank Fusion (RRF).
-    RRF gives higher scores to documents that rank well in both lists.
-    Returns merged and re-ranked list.
-    """
-    scores = {}
-    doc_map = {}
+    """Fuse dense and keyword rankings; a document ranked by both is promoted."""
+    if k < 1:
+        raise ValueError("RRF rank constant must be at least 1.")
+    if dense_weight < 0 or bm25_weight < 0:
+        raise ValueError("RRF weights cannot be negative.")
 
-    # score dense results
-    for rank, doc in enumerate(dense_results):
-        key = _document_identity(doc)
-        scores[key] = scores.get(key, 0) + 1 / (k + rank + 1)
-        doc_map[key] = doc
+    scores: dict[tuple, float] = {}
+    doc_map: dict[tuple, Document] = {}
+    first_seen: dict[tuple, int] = {}
+    order = 0
 
-    # score BM25 results
-    for rank, doc in enumerate(bm25_results):
-        key = _document_identity(doc)
-        scores[key] = scores.get(key, 0) + 1 / (k + rank + 1)
-        doc_map[key] = doc
+    for weight, results in ((dense_weight, dense_results or []), (bm25_weight, bm25_results or [])):
+        for rank, doc in enumerate(results):
+            key = _document_identity(doc)
+            scores[key] = scores.get(key, 0.0) + weight / (k + rank + 1)
+            doc_map[key] = doc
+            if key not in first_seen:
+                first_seen[key] = order
+                order += 1
 
-    # sort by combined score
-    sorted_keys = sorted(scores, key=scores.get, reverse=True)
-    return [doc_map[key] for key in sorted_keys]
+    sorted_keys = sorted(scores, key=lambda key: (-scores[key], first_seen[key]))
+    return _deduplicate_documents([doc_map[key] for key in sorted_keys])
+
+
+def _invoke(retriever: Any, query: str, label: str) -> list[Document]:
+    if retriever is None:
+        return []
+    invoke = getattr(retriever, "invoke", None)
+    if not callable(invoke):
+        raise TypeError(f"{label} retriever does not expose invoke().")
+    results = invoke(query)
+    return list(results or [])
+
+
+def _configured_int(name: str, default: int, minimum: int, maximum: int) -> int:
+    try:
+        value = int(os.getenv(name, str(default)))
+    except (TypeError, ValueError):
+        value = default
+    return max(minimum, min(value, maximum))
+
+
+def _configured_float(name: str, default: float) -> float:
+    try:
+        value = float(os.getenv(name, str(default)))
+    except (TypeError, ValueError):
+        value = default
+    return max(0.0, min(value, 5.0))
 
 
 def hybrid_retrieve(
     query: str,
     dense_retriever,
-    bm25_retriever: BM25Retriever,
-    top_n: int = 10
+    bm25_retriever,
+    top_n: int = 20,
 ) -> list[Document]:
+    """Run dense and BM25 concurrently, failing open if either one is unavailable.
+
+    The retrievers are read-only for a query; each result set is fused using RRF.
+    A failure in one retriever does not disable the other retrieval channel.
     """
-    Main retrieval function.
-    Queries both dense and BM25 retrievers,
-    combines results with RRF, returns top_n.
-    """
-    print(f"🔍 Retrieving for: '{query}'")
+    query = str(query or "").strip()
+    if not query or top_n <= 0:
+        return []
 
-    # Dense and keyword retrieval are independent read-only operations. Run
-    # them concurrently to reduce interactive chat retrieval latency.
-    with ThreadPoolExecutor(max_workers=2, thread_name_prefix="chat-retrieval") as pool:
-        dense_future = pool.submit(dense_retriever.invoke, query)
-        bm25_future = pool.submit(bm25_retriever.invoke, query)
-        dense_results = dense_future.result()
-        bm25_results = bm25_future.result()
+    dense_weight = _configured_float("RAG_DENSE_RRF_WEIGHT", 1.0)
+    bm25_weight = _configured_float("RAG_BM25_RRF_WEIGHT", 1.0)
+    rank_constant = _configured_int("RAG_RRF_RANK_CONSTANT", 60, 1, 200)
 
-    print(f"   Dense results : {len(dense_results)}")
-    print(f"   BM25 results  : {len(bm25_results)}")
+    with ThreadPoolExecutor(max_workers=2, thread_name_prefix="rag-retrieval") as pool:
+        dense_future = pool.submit(_invoke, dense_retriever, query, "Dense")
+        bm25_future = pool.submit(_invoke, bm25_retriever, query, "BM25")
+        dense_results: list[Document] = []
+        bm25_results: list[Document] = []
+        errors: list[str] = []
 
-    # combine with RRF
-    merged = reciprocal_rank_fusion(dense_results, bm25_results)
-    final  = merged[:top_n]
+        try:
+            dense_results = dense_future.result()
+        except Exception as exc:
+            errors.append(f"dense: {exc}")
+            LOGGER.warning("Dense retrieval failed; continuing with BM25: %s", exc)
 
-    print(f"   After RRF     : {len(final)} chunks")
-    return final
+        try:
+            bm25_results = bm25_future.result()
+        except Exception as exc:
+            errors.append(f"bm25: {exc}")
+            LOGGER.warning("BM25 retrieval failed; continuing with dense retrieval: %s", exc)
+
+    if not dense_results and not bm25_results and errors:
+        raise RuntimeError("Both retrieval channels failed: " + "; ".join(errors))
+
+    merged = reciprocal_rank_fusion(
+        dense_results,
+        bm25_results,
+        k=rank_constant,
+        dense_weight=dense_weight,
+        bm25_weight=bm25_weight,
+    )
+    return merged[:max(0, int(top_n))]

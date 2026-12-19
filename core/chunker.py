@@ -66,17 +66,27 @@ def _base_metadata(source: str, chunk_id: int, method: str) -> dict:
     return metadata
 
 
-def chunk_fixed(
-    text: str,
-    source: str = "unknown",
-    chunk_size: int | None = None,
-    overlap: int | None = None,
-) -> list[Document]:
-    chunk_size = max(200, int(chunk_size if chunk_size is not None else os.getenv("FIXED_CHUNK_SIZE", "900")))
-    overlap = max(0, int(overlap if overlap is not None else os.getenv("FIXED_CHUNK_OVERLAP", "120")))
-    if overlap >= chunk_size:
-        raise ValueError("FIXED_CHUNK_OVERLAP must be smaller than FIXED_CHUNK_SIZE.")
+def _fixed_chunk_settings(chunk_size: int | None, overlap: int | None) -> tuple[int, int]:
+    """Read bounded chunk settings for newly indexed fixed-size documents."""
+    try:
+        configured_size = int(os.getenv("RAG_FIXED_CHUNK_SIZE", "700"))
+    except (TypeError, ValueError):
+        configured_size = 700
+    try:
+        configured_overlap = int(os.getenv("RAG_FIXED_CHUNK_OVERLAP", "100"))
+    except (TypeError, ValueError):
+        configured_overlap = 100
 
+    size = configured_size if chunk_size is None else int(chunk_size)
+    overlap_size = configured_overlap if overlap is None else int(overlap)
+    size = max(200, min(size, 4000))
+    overlap_size = max(0, min(overlap_size, size // 3))
+    return size, overlap_size
+
+
+def chunk_fixed(text: str, source: str = "unknown",
+                chunk_size: int | None = None, overlap: int | None = None) -> list[Document]:
+    chunk_size, overlap = _fixed_chunk_settings(chunk_size, overlap)
     splitter = RecursiveCharacterTextSplitter(
         chunk_size=chunk_size,
         chunk_overlap=overlap,

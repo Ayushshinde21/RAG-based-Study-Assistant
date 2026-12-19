@@ -133,7 +133,7 @@ class TestImportantChunkSelection(unittest.TestCase):
         dense = FakeDenseRetriever()
         bm25 = FakeBM25Retriever()
 
-        def fake_rrf(dense_results, bm25_results):
+        def fake_rrf(dense_results, bm25_results, **kwargs):
             merged = []
             seen = set()
             for doc in dense_results + bm25_results:
@@ -152,7 +152,12 @@ class TestImportantChunkSelection(unittest.TestCase):
             rerank_calls.append((query, len(candidates), top_n))
             return list(reversed(candidates))[:top_n]
 
-        fake_reranker_module.rerank = fake_rerank
+        def fake_rerank_with_scores(query, candidates, top_n):
+            rerank_calls.append((query, len(candidates), top_n))
+            ranked = list(reversed(candidates))[:top_n]
+            return [(float(index), doc) for index, doc in enumerate(ranked)]
+
+        fake_reranker_module.rerank_with_scores = fake_rerank_with_scores
         with mock.patch.dict(sys.modules, {
             "core.hybrid_retriever": fake_hybrid_module,
             "core.reranker": fake_reranker_module,
@@ -201,13 +206,15 @@ class TestImportantChunkSelection(unittest.TestCase):
         dense = FakeDenseRetriever()
         bm25 = FakeBM25Retriever()
 
-        def fake_rrf(dense_results, bm25_results):
+        def fake_rrf(dense_results, bm25_results, **kwargs):
             return list(dict.fromkeys(dense_results + bm25_results))
 
         fake_hybrid_module = types.ModuleType("core.hybrid_retriever")
         fake_hybrid_module.reciprocal_rank_fusion = fake_rrf
         fake_reranker_module = types.ModuleType("core.reranker")
-        fake_reranker_module.rerank = lambda query, candidates, top_n: list(candidates)[:top_n]
+        fake_reranker_module.rerank_with_scores = lambda query, candidates, top_n: [
+            (float(index), doc) for index, doc in enumerate(list(candidates)[:top_n])
+        ]
 
         chunk_selector._IMPORTANCE_CACHE.clear()
         with mock.patch.dict(sys.modules, {

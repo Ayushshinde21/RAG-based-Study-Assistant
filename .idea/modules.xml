@@ -2,7 +2,7 @@
 <project version="4">
   <component name="ProjectModuleManager">
     <modules>
-      <module fileurl="file://$PROJECT_DIR$/.idea/RAG-based-Study-Assistant.iml" filepath="$PROJECT_DIR$/.idea/RAG-based-Study-Assistant.iml" />
+      <module fileurl="file://$PROJECT_DIR$/.idea/RAG-Based-Study-Assistant.iml" filepath="$PROJECT_DIR$/.idea/RAG-Based-Study-Assistant.iml" />
     </modules>
   </component>
 </project>

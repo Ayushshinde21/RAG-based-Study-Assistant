@@ -498,6 +498,8 @@ CONTENT QUALITY — remove noise without losing meaning:
 - Keep definitions, reasoning, important distinctions, steps, assumptions, limitations, and lecturer-emphasised points.
 - Do not add generic textbook material, unsupported facts, invented examples, or conclusions that are not present in the sources.
 - If transcript and lecturer material conflict, state the conflict clearly instead of choosing one silently.
+- SOURCE TRACEABILITY: When the source map provides identifiers such as `[Evidence 004]`, attach the exact identifier to the sentence or bullet it supports. Use only identifiers that appear in the supplied material. Never invent evidence numbers or cite an excerpt that does not support the adjacent claim. If no evidence identifier is supplied, use the actual source header/location when available rather than fabricating a citation.
+- Do not state that an omitted part of the lecture was covered. Distinguish explicit lecture statements from unclear or missing details.
 
 STRUCTURE AND WRITING:
 - Start with a descriptive `#` heading naming the specific lecture topic, not a generic heading such as "Summary", then use a logical hierarchy of `##` and `###` headings.
@@ -688,6 +690,7 @@ def summarize(
         instruction = _summary_instruction() + (
             "\n\nUse the shared lecture evidence map below as the source of truth. Cover the core concepts "
             "and preserve formulas, definitions, process steps and source-supported distinctions. "
+            "Keep exact [Evidence NNN] identifiers beside the claims they support; never invent identifiers. "
             "Do not add information that is not supported by the evidence map."
         )
         prompt = (
@@ -708,6 +711,8 @@ def summarize(
         )
         if not summary:
             raise RuntimeError("The AI returned an empty summary. Please try again.")
+        from features.source_traceability import validate_evidence_references
+        summary = validate_evidence_references(summary, source_map)
         print(
             f"[PERF] Summary: shared-map generation={time.perf_counter() - total_started:.2f}s, "
             f"source-map chars={len(source_map)}"

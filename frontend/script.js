@@ -3126,7 +3126,12 @@ function renderQuiz(out, qs, quizId, lectureId, alive = () => true, attempts = [
     const result = item.result || {};
     return `<div class="saved-quiz-attempt"><strong>${Number(result.score || 0)} / ${Number(result.total || 0)} (${Number(result.percentage || 0).toFixed(0)}%)</strong><span>${esc(fmt(item.attempted_at) || "Saved attempt")}</span></div>`;
   }).join("")}</section>` : "";
-  out.innerHTML = `${attemptHistory}<form id="qf">${qs.map((q, i) => `<fieldset class="card"><legend>${i + 1}. ${esc(q.question)}</legend>${Object.entries(q.options).map(([k, v]) => `<label class="opt"><input type="radio" name="q${i}" value="${esc(k)}"> <b>${esc(k)}.</b> ${esc(v)}</label>`).join("")}<p class="why" hidden></p></fieldset>`).join("")}<button class="btn" type="submit">Check answers</button> <span id="score" role="status"></span></form>`;
+  out.innerHTML = `${attemptHistory}<form id="qf">${qs.map((q, i) => {
+    const difficulty = ["easy", "moderate", "challenging"].includes(String(q.difficulty || "").toLowerCase()) ? String(q.difficulty).toLowerCase() : "";
+    const questionType = ["recall", "conceptual", "application", "analysis"].includes(String(q.question_type || "").toLowerCase()) ? String(q.question_type).toLowerCase() : "";
+    const tags = [difficulty, questionType].filter(Boolean).map((tag) => `<span class="quiz-question-tag">${esc(tag)}</span>`).join("");
+    return `<fieldset class="card"><legend>${i + 1}. ${esc(q.question)}${tags ? `<span class="quiz-question-tags">${tags}</span>` : ""}</legend>${Object.entries(q.options).map(([k, v]) => `<label class="opt"><input type="radio" name="q${i}" value="${esc(k)}"> <b>${esc(k)}.</b> ${esc(v)}</label>`).join("")}<p class="why" hidden></p></fieldset>`;
+  }).join("")}<button class="btn" type="submit">Check answers</button> <span id="score" role="status"></span></form>`;
   const form = out.querySelector("#qf");
   form.onsubmit = async (e) => {
     e.preventDefault();

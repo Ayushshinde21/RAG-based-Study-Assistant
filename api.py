@@ -57,6 +57,15 @@ TITLES_PATH = "lecture_titles.json"
 # YouTube blocks downloads from cloud servers (HTTP 403), so the hosted build sets this to 0.
 YOUTUBE_ENABLED = os.getenv("YOUTUBE_ENABLED", "1") == "1"
 
+
+def _rag_retrieval_candidates() -> int:
+    """Use one bounded candidate-pool size for lecture indexing and runtime loads."""
+    try:
+        configured = int(os.getenv("RAG_RETRIEVAL_CANDIDATES", "20"))
+    except (TypeError, ValueError):
+        configured = 20
+    return max(5, min(configured, 60))
+
 @asynccontextmanager
 async def lifespan(_app):
     if os.getenv("VECTOR_STORE_BACKEND", "chroma").strip().lower() == "postgres":
@@ -71,11 +80,10 @@ async def lifespan(_app):
     # On Cloud Run (WARMUP=1) load every model before the first request.
     if os.getenv("WARMUP") == "1":
         import utils.transcriber  # noqa: F401
-        from core.reranker import warmup as warmup_reranker
+        from core.reranker import warmup_reranker
+        warmup_reranker()
         from core.vector_store import get_embeddings
         get_embeddings()
-        if os.getenv("RERANKER_WARMUP", "0") == "1":
-            warmup_reranker()
     stop_event = threading.Event()
     workers: list[threading.Thread] = []
     worker_enabled = os.getenv("GENERATION_JOB_WORKER_ENABLED", "1") == "1"
@@ -350,9 +358,10 @@ MAX_RUNTIME_LECTURES = max(1, int(os.getenv("MAX_RUNTIME_LECTURES", "8")))
 MAX_GENERATED_CONTENT_CACHE = max(1, int(os.getenv("MAX_GENERATED_CONTENT_CACHE", "64")))
 GENERATION_LOCKS: dict[tuple[str, str], threading.Lock] = {}
 GENERATION_LOCKS_LOCK = threading.Lock()
-GENERATION_CACHE_VERSION = "2026-12-07-rag-hybrid-importance-top50-top100-v2"
-SUMMARY_NOTES_CACHE_VERSION = "2026-12-07-gemini-shared-map-progressive-top50-v5"
-LECTURE_MAP_CACHE_VERSION = "2026-12-07-shared-evidence-map-top50-v2"
+RAG_PHASE1_BUILD_VERSION = "2026-12-19-phase1-rag-quality-v1"
+GENERATION_CACHE_VERSION = "2026-12-19-rag-retrieval-quiz-quality-v3"
+SUMMARY_NOTES_CACHE_VERSION = "2026-12-19-source-traceable-study-material-v6"
+LECTURE_MAP_CACHE_VERSION = "2026-12-19-shared-evidence-map-source-traceability-v3"
 GENERATION_JOB_POLL_SECONDS = max(0.25, float(os.getenv("GENERATION_JOB_POLL_SECONDS", "1.5")))
 GENERATION_JOB_LEASE_SECONDS = max(120, int(os.getenv("GENERATION_JOB_LEASE_SECONDS", "300")))
 GENERATION_MAX_CONCURRENT_JOBS = max(1, min(4, int(os.getenv("GENERATION_MAX_CONCURRENT_JOBS", "2"))))
@@ -745,6 +754,7 @@ def _generation_job_dedupe_key(owner_user_id: int, lecture_id: str, job_type: st
         str(owner_user_id), str(lecture_id), job_type, source_hash,
         model_config["task"], model_config.get("provider", "groq"),
         model_config["model"], model_config["reasoning_effort"],
+        RAG_PHASE1_BUILD_VERSION,
     ))
     return hashlib.sha256(dedupe_payload.encode("utf-8")).hexdigest()
 
@@ -1015,14 +1025,7 @@ def get_runtime(lecture_id: str) -> dict:
         if rt:
             RUNTIME.move_to_end(lecture_id)
             return rt
-    from core.vector_store import (
-        VECTOR_DIMENSIONS,
-        embedding_model_for_documents,
-        get_lecture,
-        load_vector_store,
-        get_all_docs_from_store,
-        get_dense_retriever,
-    )
+    from core.vector_store import get_lecture, load_vector_store, get_all_docs_from_store, get_dense_retriever
     from core.bm25_index import build_bm25_retriever
 
     lecture = get_lecture(lecture_id)
@@ -1035,37 +1038,18 @@ def get_runtime(lecture_id: str) -> dict:
                 RUNTIME.move_to_end(lecture_id)
                 return rt
         try:
-            # First read stored passages without querying the vector index. Their
-            # metadata identifies the embedding model used at indexing time, so
-            # old English-only indexes remain searchable after multilingual rollout.
             vs = load_vector_store(
                 lecture["collection_name"],
                 owner_user_id=lecture.get("owner_user_id"),
-                inspection_only=True,
             )
             docs = get_all_docs_from_store(vs)
             if not docs:
                 raise RuntimeError("The saved index for this lecture is empty or missing.")
-            index_embedding_model = embedding_model_for_documents(docs)
-            index_dimensions = {
-                int((doc.metadata or {}).get("embedding_dimensions", VECTOR_DIMENSIONS))
-                for doc in docs
-                if (doc.metadata or {}).get("embedding_dimensions") is not None
-            }
-            if index_dimensions and index_dimensions != {VECTOR_DIMENSIONS}:
-                raise RuntimeError(
-                    "This lecture was indexed with a different embedding dimension. "
-                    "Re-index the lecture with the configured VECTOR_DIMENSIONS before retrieval."
-                )
-            vs = load_vector_store(
-                lecture["collection_name"],
-                owner_user_id=lecture.get("owner_user_id"),
-                embedding_model=index_embedding_model,
-            )
+            candidate_k = _rag_retrieval_candidates()
             rt = {
                 "docs": docs,
-                "dense": get_dense_retriever(vs, k=10),
-                "bm25": build_bm25_retriever(docs, k=10),
+                "dense": get_dense_retriever(vs, k=candidate_k),
+                "bm25": build_bm25_retriever(docs, k=candidate_k),
             }
         except HTTPException:
             raise
@@ -1109,7 +1093,7 @@ def get_engine(lecture_id: str, session_id: str, user_id: int):
 
 # ── Processing pipeline (process_uploaded_file from app.py, minus Streamlit) ─
 STEPS = ["Extracting audio", "Transcribing lecture", "Chunking transcript",
-         "Building search index", "Preparing retrieval components", "Saving to library"]
+         "Building search index", "Warming up reranker", "Saving to library"]
 
 
 def set_step(job: dict, i: int):
@@ -1249,12 +1233,13 @@ def run_job(
                 collection_name=collection,
                 owner_user_id=owner_user_id,
             )
-            dense = get_dense_retriever(vector_store, k=10)
-            bm25 = build_bm25_retriever(docs, k=10)
+            candidate_k = _rag_retrieval_candidates()
+            dense = get_dense_retriever(vector_store, k=candidate_k)
+            bm25 = build_bm25_retriever(docs, k=candidate_k)
 
             set_step(job, 4)
-            # The reranker now loads lazily on the first chat request; avoid
-            # paying its memory/cold-start cost during lecture ingestion.
+            from core.reranker import warmup_reranker
+            warmup_reranker()
 
             set_step(job, 5)
             fallback_source = audio_path or source
@@ -1370,8 +1355,9 @@ def run_document_job(job_id: str, uploaded_files: list[dict], owner_user_id: int
                 collection_name=collection_name,
                 owner_user_id=owner_user_id,
             )
-            dense = get_dense_retriever(vector_store, k=10)
-            bm25 = build_bm25_retriever(all_docs, k=10)
+            candidate_k = _rag_retrieval_candidates()
+            dense = get_dense_retriever(vector_store, k=candidate_k)
+            bm25 = build_bm25_retriever(all_docs, k=candidate_k)
 
             job.update(step=4, stage="Saving the document study workspace")
             stems = [os.path.splitext(name)[0] for name in indexed_filenames]

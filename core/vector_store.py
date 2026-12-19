@@ -23,12 +23,7 @@ CHROMA_HOST = os.getenv("CHROMA_HOST", "127.0.0.1").strip()
 CHROMA_PORT = int(os.getenv("CHROMA_PORT", "8000"))
 CHROMA_SSL = os.getenv("CHROMA_SSL", "0").strip().lower() in {"1", "true", "yes"}
 DEFAULT_COLLECTION = "lecture_chunks"
-DEFAULT_EMBEDDING_MODEL = os.getenv(
-    "EMBEDDING_MODEL", "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
-).strip()
-LEGACY_EMBEDDING_MODEL = os.getenv("LEGACY_EMBEDDING_MODEL", "all-MiniLM-L6-v2").strip()
-_embeddings_instances: dict[str, object] = {}
-_embeddings_lock = threading.Lock()
+_embeddings_instance = None
 _pg_schema_initialized = False
 _pg_schema_lock = threading.Lock()
 
@@ -44,60 +39,14 @@ if CHROMA_MODE == "remote" and not CHROMA_HOST:
     raise ValueError("CHROMA_HOST is required in remote mode.")
 
 
-class _E5EmbeddingAdapter:
-    """Apply the required E5 query/passage prefixes without changing callers."""
-
-    def __init__(self, embeddings):
-        self._embeddings = embeddings
-
-    def embed_documents(self, texts: list[str]) -> list[list[float]]:
-        return self._embeddings.embed_documents([f"passage: {text}" for text in texts])
-
-    def embed_query(self, text: str) -> list[float]:
-        return self._embeddings.embed_query(f"query: {text}")
-
-
-def get_embeddings(model_name: str | None = None):
-    """Return one cached embedding client per model, allowing legacy indexes to coexist."""
-    selected_model = (model_name or DEFAULT_EMBEDDING_MODEL).strip()
-    if not selected_model:
-        raise ValueError("EMBEDDING_MODEL cannot be empty.")
-    cached = _embeddings_instances.get(selected_model)
-    if cached is not None:
-        return cached
-
-    with _embeddings_lock:
-        cached = _embeddings_instances.get(selected_model)
-        if cached is not None:
-            return cached
-        embeddings = HuggingFaceEmbeddings(
-            model_name=selected_model,
+def get_embeddings():
+    global _embeddings_instance
+    if _embeddings_instance is None:
+        _embeddings_instance = HuggingFaceEmbeddings(
+            model_name=os.getenv("EMBEDDING_MODEL", "all-MiniLM-L6-v2"),
             model_kwargs={"device": os.getenv("EMBEDDING_DEVICE", "cpu")},
-            encode_kwargs={"normalize_embeddings": True},
         )
-        if "multilingual-e5" in selected_model.lower():
-            embeddings = _E5EmbeddingAdapter(embeddings)
-        _embeddings_instances[selected_model] = embeddings
-        return embeddings
-
-
-def embedding_model_for_documents(docs: list[Document]) -> str:
-    """Identify an index's embedding model; untagged indexes are legacy MiniLM."""
-    if not docs:
-        raise ValueError("Cannot identify an embedding model for an empty lecture index.")
-
-    tagged_models = [
-        str((doc.metadata or {}).get("embedding_model", "")).strip()
-        for doc in docs
-    ]
-    models = {model for model in tagged_models if model}
-    has_untagged_chunks = any(not model for model in tagged_models)
-    if len(models) > 1 or (models and has_untagged_chunks):
-        raise RuntimeError(
-            "This lecture index contains chunks with mixed or missing embedding-model metadata. "
-            "Rebuild the lecture index before retrieval."
-        )
-    return next(iter(models)) if models else LEGACY_EMBEDDING_MODEL
+    return _embeddings_instance
 
 
 def _chroma_client_kwargs() -> dict:
@@ -285,18 +234,12 @@ class _PostgresDenseRetriever:
 
 
 class PostgresVectorStore:
-    def __init__(
-        self,
-        collection_name: str,
-        owner_user_id: int | None = None,
-        embedding_model: str | None = None,
-    ):
+    def __init__(self, collection_name: str, owner_user_id: int | None = None):
         if not collection_name or len(collection_name) > 128:
             raise ValueError("Invalid vector collection name.")
         initialize_vector_store()
         self.collection_name = collection_name
         self.owner_user_id = int(owner_user_id) if owner_user_id is not None else None
-        self.embedding_model = (embedding_model or DEFAULT_EMBEDDING_MODEL).strip()
 
     def _insert_documents(self, conn, documents: list[Document], vectors: list[list[float]]) -> list[str]:
         if not documents:
@@ -326,13 +269,7 @@ class PostgresVectorStore:
         return ids
 
     def _embed_documents(self, documents: list[Document]) -> list[list[float]]:
-        for doc in documents:
-            doc.metadata = dict(doc.metadata or {})
-            doc.metadata["embedding_model"] = self.embedding_model
-            doc.metadata["embedding_dimensions"] = VECTOR_DIMENSIONS
-        vectors = get_embeddings(self.embedding_model).embed_documents(
-            [doc.page_content for doc in documents]
-        )
+        vectors = get_embeddings().embed_documents([doc.page_content for doc in documents])
         if len(vectors) != len(documents) or any(len(vector) != VECTOR_DIMENSIONS for vector in vectors):
             raise RuntimeError(
                 f"Embedding dimensions do not match VECTOR_DIMENSIONS={VECTOR_DIMENSIONS}."
@@ -361,7 +298,7 @@ class PostgresVectorStore:
         if not query.strip():
             return []
         result_limit = max(1, min(int(k), 100))
-        vector = get_embeddings(self.embedding_model).embed_query(query)
+        vector = get_embeddings().embed_query(query)
         if len(vector) != VECTOR_DIMENSIONS:
             raise RuntimeError(
                 f"Embedding dimensions do not match VECTOR_DIMENSIONS={VECTOR_DIMENSIONS}."
@@ -479,19 +416,13 @@ def build_vector_store(
     print(f"Building {VECTOR_STORE_BACKEND} vector store (collection: {collection_name})...")
     if reset:
         delete_collection(collection_name, owner_user_id=owner_user_id)
-    for doc in docs:
-        doc.metadata = dict(doc.metadata or {})
-        doc.metadata["embedding_model"] = DEFAULT_EMBEDDING_MODEL
-        doc.metadata["embedding_dimensions"] = VECTOR_DIMENSIONS
     if VECTOR_STORE_BACKEND == "postgres":
         initialize_vector_store()
-        vector_store = PostgresVectorStore(
-            collection_name, owner_user_id, embedding_model=DEFAULT_EMBEDDING_MODEL
-        )
+        vector_store = PostgresVectorStore(collection_name, owner_user_id)
         vector_store.add_documents(docs)
     else:
         from langchain_chroma import Chroma
-        embeddings = get_embeddings(DEFAULT_EMBEDDING_MODEL)
+        embeddings = get_embeddings()
         if CHROMA_MODE == "remote":
             vector_store = Chroma(
                 collection_name=collection_name,
@@ -511,22 +442,16 @@ def build_vector_store(
     return vector_store
 
 
-def load_vector_store(
-    collection_name: str = DEFAULT_COLLECTION,
-    owner_user_id: int | None = None,
-    embedding_model: str | None = None,
-    inspection_only: bool = False,
-):
-    selected_model = embedding_model or DEFAULT_EMBEDDING_MODEL
+def load_vector_store(collection_name: str = DEFAULT_COLLECTION, owner_user_id: int | None = None):
     if VECTOR_STORE_BACKEND == "postgres":
         initialize_vector_store()
-        return PostgresVectorStore(collection_name, owner_user_id, embedding_model=selected_model)
+        return PostgresVectorStore(collection_name, owner_user_id)
     if CHROMA_MODE == "local" and not os.path.exists(CHROMA_DIR):
         raise FileNotFoundError("No vector store found. Run build first.")
     from langchain_chroma import Chroma
     return Chroma(
         collection_name=collection_name,
-        embedding_function=None if inspection_only else get_embeddings(selected_model),
+        embedding_function=get_embeddings(),
         **_chroma_client_kwargs(),
     )
 
@@ -613,31 +538,6 @@ def register_lecture(
         lectures.append(record)
         _save_registry(lectures)
     return lecture_id
-
-
-def update_lecture_collection(lecture_id: str, collection_name: str) -> bool:
-    """Atomically point a stable lecture ID at a newly built vector collection."""
-    if not collection_name or len(collection_name) > 128:
-        raise ValueError("Invalid vector collection name.")
-    if VECTOR_STORE_BACKEND == "postgres":
-        initialize_vector_store()
-        with postgres_connection() as conn:
-            cursor = conn.execute(
-                "UPDATE study_lectures SET collection_name = %s WHERE id = %s",
-                (collection_name, str(lecture_id)),
-            )
-        return cursor.rowcount > 0
-
-    lectures = _load_registry()
-    found = False
-    for lecture in lectures:
-        if lecture.get("id") == str(lecture_id):
-            lecture["collection_name"] = collection_name
-            found = True
-            break
-    if found:
-        _save_registry(lectures)
-    return found
 
 
 def list_lectures() -> list[dict]:

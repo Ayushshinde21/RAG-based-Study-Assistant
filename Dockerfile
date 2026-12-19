@@ -26,9 +26,8 @@ RUN pip install -r requirements-cloud.txt
 
 # Bake the models into the image so a cold start doesn't download them
 RUN python -c "from sentence_transformers import SentenceTransformer, CrossEncoder; \
-SentenceTransformer('sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2'); \
 SentenceTransformer('all-MiniLM-L6-v2'); \
-CrossEncoder('BAAI/bge-reranker-v2-m3')" \
+CrossEncoder('cross-encoder/ms-marco-MiniLM-L-6-v2')" \
  && python -c "from faster_whisper import WhisperModel; \
 WhisperModel('small', device='cpu', compute_type='int8')"
 
