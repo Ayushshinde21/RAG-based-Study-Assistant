@@ -1,7 +1,18 @@
 import logging
 import os
 import re
+import threading
 import time
+from collections import OrderedDict
+
+from core.multilingual import (
+    build_multilingual_query_rewrite_prompt,
+    detect_query_language,
+    extract_protected_terms,
+    normalize_multilingual_text,
+    parse_multilingual_query_rewrite,
+    resolve_response_language,
+)
 
 from langchain_core.documents import Document
 from langchain_community.chat_message_histories import ChatMessageHistory
@@ -360,7 +371,11 @@ def _prune_distant_weak_passages(
     return kept
 
 
-def _retrieval_has_weak_support(query: str, scored_docs: list[tuple[float | None, Document]]) -> bool:
+def _retrieval_has_weak_support(
+    query: str,
+    scored_docs: list[tuple[float | None, Document]],
+    original_query: str | None = None,
+) -> bool:
     """Conservative low-support guard for obvious topic mismatches.
 
     It only rejects when lexical overlap is absent/very weak *and* the active
@@ -381,10 +396,16 @@ def _retrieval_has_weak_support(query: str, scored_docs: list[tuple[float | None
         return False
     context_text = "\n".join(doc.page_content or "" for _, doc in scored_docs)
     query_has_devanagari = bool(re.search(r"[\u0900-\u097f]", query))
+    original_query = str(original_query or "")
+    original_has_devanagari = bool(re.search(r"[\u0900-\u097f]", original_query))
+    original_is_hinglish = detect_query_language(original_query) == "hinglish"
     context_has_devanagari = bool(re.search(r"[\u0900-\u097f]", context_text))
-    if query_has_devanagari and not context_has_devanagari:
-        # Lexical overlap and an English-only cross-encoder are not reliable
-        # grounds for rejecting a Hindi query against English lecture material.
+    if (
+        (query_has_devanagari or original_has_devanagari) and not context_has_devanagari
+    ) or (original_is_hinglish and context_has_devanagari):
+        # The configured CrossEncoder is English-oriented. Do not let its low
+        # cross-script score reject Hindi/Hinglish questions against a lecture
+        # written in the other script.
         return False
     context_terms = set()
     for _, doc in scored_docs:
@@ -440,14 +461,13 @@ def build_prompt(query: str, context_docs: list[Document],
     ])
 
     preferences = preferences or {}
-    language = preferences.get("response_language", "auto")
+    language = resolve_response_language(query, preferences.get("response_language", "auto"))
     style = preferences.get("response_style", "balanced")
     length = preferences.get("response_length", "standard")
     language_rules = {
-        "auto": "Use the same language as the student's question (English, Hindi, or Hinglish).",
-        "English": "Answer in English. Retain standard technical terms when appropriate.",
-        "Hindi": "Answer in Hindi. Keep technical terms in English when that is clearer for learning.",
-        "Hinglish": "Answer in natural Hinglish using Latin script, while keeping important technical terms in English.",
+        "English": "Answer in clear English.",
+        "Hindi": "Answer in natural Hindi written in Devanagari script. Keep technical terminology in English when that is clearer for learning.",
+        "Hinglish": "Answer in natural Hinglish written in Latin/Roman script, while keeping important technical terminology in English.",
     }
     style_rules = {
         "balanced": "Use a clear, balanced tutoring style suited to the question.",
@@ -460,13 +480,23 @@ def build_prompt(query: str, context_docs: list[Document],
         "standard": "Use a moderate level of detail with short sections where useful.",
         "detailed": "Give a fuller explanation of relevant steps, reasoning, and examples when the lecture supports them.",
     }
-    preference_block = "\n".join([
+    protected_terms = extract_protected_terms(query)
+    preference_lines = [
         "STUDENT RESPONSE PREFERENCES",
-        "- Language: " + language_rules.get(language, language_rules["auto"]),
+        "- Language: " + language_rules.get(language, language_rules["English"]),
         "- Style: " + style_rules.get(style, style_rules["balanced"]),
         "- Length: " + length_rules.get(length, length_rules["standard"]),
         "These preferences never override the lecture-grounding and accuracy rules.",
-    ])
+        "TECHNICAL TERMINOLOGY",
+        "- Preserve the exact spelling, capitalization, punctuation, and language of technical terms, acronyms, model names, APIs, programming languages, identifiers, formulas, and code.",
+        "- Do not translate or transliterate technical terms, code identifiers, formulas, citation labels, filenames, or source names.",
+        "- Keep technical terms in Latin script even inside Hindi or Hinglish explanations.",
+    ]
+    if protected_terms:
+        preference_lines.append(
+            "- Preserve these exact terms from the student's question: " + ", ".join(protected_terms)
+        )
+    preference_block = "\n".join(preference_lines)
 
     return f"""You are Campus Study Desk, a precise and patient AI study tutor.
 
@@ -489,7 +519,9 @@ GROUNDING AND ACCURACY
 - Mention a timestamp only when it is explicitly supplied with a lecture chunk. Do not make up a timestamp.
 
 ANSWER STRUCTURE AND READABILITY
-- Reply in the same language as the student's question (English, Hindi, or Hinglish) unless they request another language. Keep technical terms in English when that is clearer.
+- Follow the response language in STUDENT RESPONSE PREFERENCES. When Auto is selected, use the language detected from the current question.
+- For Hindi, write Hindi prose in Devanagari script. For Hinglish, use natural Romanized Hindi in Latin script with English technical terms.
+- Keep the original spelling of technical terms, acronyms, APIs, model names, programming identifiers, formulas, and code. Do not translate or transliterate them.
 - Write in clean Markdown so headings, bullets, numbered steps, tables, and code blocks render correctly. Use ordinary spaces and actual line breaks; do not encode spaces as HTML entities such as `&#x20;` or `&nbsp;`.
 - Answer the exact question first. For most academic answers longer than a few sentences, use this default structure: `## Direct answer`, `## Explanation`, and `## Key points` (2–5 concise bullets). Add `## Example` only when an example is supported by the lecture and helps understanding. Do not force headings into a one-sentence factual reply.
 - Avoid repeating the same claim in the direct answer, explanation, and key points. Prefer a compact answer over adding sections that do not contribute new lecture-supported information.
@@ -570,37 +602,162 @@ class RAGEngine:
         self.bm25_retriever = bm25_retriever
         self.llm = get_llm()
         self.memory = get_memory()
+        self._multilingual_query_cache = OrderedDict()
+        self._multilingual_query_cache_lock = threading.Lock()
         print("RAG Engine initialized")
 
-    def _invoke_with_retry(self, prompt: str, max_attempts: int = 3):
+    def _invoke_with_retry(
+        self,
+        prompt: str,
+        max_attempts: int = 3,
+        max_output_tokens: int | None = None,
+    ):
         from core.llm import invoke_with_retry
-        return invoke_with_retry(self.llm, prompt, max_attempts=max_attempts)
+
+        kwargs = {"max_attempts": max_attempts}
+        if max_output_tokens is not None:
+            kwargs["max_output_tokens"] = max_output_tokens
+        return invoke_with_retry(self.llm, prompt, **kwargs)
+
+    def _rewrite_multilingual_queries(
+        self,
+        retrieval_query: str,
+        relevance_query: str,
+    ) -> tuple[str, str]:
+        """Create English-only retrieval variants while retaining the originals.
+
+        The rewrite is retrieval-only: the student's original question is still
+        used for answer generation, chat history, persistence, and citations.
+        Provider failures fail open to the established original-query behavior.
+        """
+        original_retrieval = str(retrieval_query or "").strip()
+        original_relevance = str(relevance_query or "").strip()
+        enabled = os.getenv("RAG_MULTILINGUAL_QUERY_REWRITE", "1").strip().lower()
+        if enabled in {"0", "false", "no", "off"}:
+            return original_retrieval, original_relevance
+
+        if not any(
+            detect_query_language(value) != "english"
+            for value in (original_retrieval, original_relevance)
+            if value
+        ):
+            return original_retrieval, original_relevance
+
+        cache_key = (
+            normalize_multilingual_text(original_retrieval),
+            normalize_multilingual_text(original_relevance),
+        )
+        with self._multilingual_query_cache_lock:
+            cached = self._multilingual_query_cache.get(cache_key)
+            if cached is not None:
+                self._multilingual_query_cache.move_to_end(cache_key)
+                return cached
+
+        try:
+            from core.llm import response_text
+
+            prompt = build_multilingual_query_rewrite_prompt(
+                original_retrieval,
+                original_relevance,
+            )
+            output_limit = _configured_int(
+                "RAG_MULTILINGUAL_QUERY_MAX_OUTPUT_TOKENS",
+                192,
+                64,
+                512,
+            )
+            response = self._invoke_with_retry(
+                prompt,
+                max_attempts=1,
+                max_output_tokens=output_limit,
+            )
+            translated_retrieval, translated_relevance = parse_multilingual_query_rewrite(
+                response_text(response),
+                original_retrieval,
+                original_relevance,
+            )
+            if (
+                detect_query_language(translated_retrieval) != "english"
+                or detect_query_language(translated_relevance) != "english"
+            ):
+                LOGGER.warning(
+                    "Multilingual query normalization returned a non-English variant; using original queries"
+                )
+                return original_retrieval, original_relevance
+
+            if (
+                translated_retrieval == original_retrieval
+                and translated_relevance == original_relevance
+            ):
+                return original_retrieval, original_relevance
+
+            cache_size = _configured_int(
+                "RAG_MULTILINGUAL_QUERY_CACHE_SIZE",
+                64,
+                1,
+                256,
+            )
+            with self._multilingual_query_cache_lock:
+                self._multilingual_query_cache[cache_key] = (
+                    translated_retrieval,
+                    translated_relevance,
+                )
+                self._multilingual_query_cache.move_to_end(cache_key)
+                while len(self._multilingual_query_cache) > cache_size:
+                    self._multilingual_query_cache.popitem(last=False)
+
+            LOGGER.debug("Prepared an English retrieval variant for a multilingual question")
+            return translated_retrieval, translated_relevance
+        except Exception as exc:
+            LOGGER.warning(
+                "Multilingual query normalization failed; preserving the original query: %s",
+                exc,
+            )
+            return original_retrieval, original_relevance
 
     def _retrieve(self, query: str, history_messages=None) -> list[Document]:
-        from core.hybrid_retriever import hybrid_retrieve
+        from core.hybrid_retriever import hybrid_retrieve_multi_query
         from core.reranker import rerank_with_scores
 
         retrieval_query = build_retrieval_query(query, history_messages)
         relevance_query = build_relevance_check_query(query, history_messages)
+        translated_retrieval_query, translated_relevance_query = (
+            self._rewrite_multilingual_queries(retrieval_query, relevance_query)
+        )
+        retrieval_variants = [retrieval_query]
+        if (
+            translated_retrieval_query
+            and translated_retrieval_query.casefold() != retrieval_query.casefold()
+        ):
+            retrieval_variants.append(translated_retrieval_query)
+
         candidate_k = _configured_int("RAG_RETRIEVAL_CANDIDATES", 20, 5, 60)
         final_k = _configured_int("RAG_CONTEXT_CHUNKS", 5, 1, 10)
         try:
-            candidates = hybrid_retrieve(
-                retrieval_query,
+            candidates = hybrid_retrieve_multi_query(
+                retrieval_variants,
                 self.dense_retriever,
                 self.bm25_retriever,
                 top_n=candidate_k,
             )
-            ranked = rerank_with_scores(retrieval_query, candidates, top_n=final_k)
+            reranked = rerank_with_scores(
+                translated_retrieval_query or retrieval_query,
+                candidates,
+                top_n=final_k,
+            )
         except Exception:
             LOGGER.exception("RAG retrieval failed; returning a grounded fallback")
             return []
 
-        if _retrieval_has_weak_support(relevance_query, ranked):
+        if _retrieval_has_weak_support(
+            translated_relevance_query,
+            reranked,
+            original_query=relevance_query,
+        ):
             LOGGER.info("RAG relevance guard rejected a low-overlap, low-reranker-score result set")
             return []
-        ranked = _prune_distant_weak_passages(relevance_query, ranked)
-        return [doc for _, doc in ranked]
+        reranked = _prune_distant_weak_passages(translated_relevance_query, reranked)
+        return [doc for _, doc in reranked]
 
     def _messages_and_history(self, use_memory: bool) -> tuple[list, str]:
         messages = list(self.memory.messages[-MEMORY_WINDOW:]) if use_memory else []

@@ -80,3 +80,62 @@ class TestVectorStoreSignature(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+
+class TestHybridMultiQueryRetrieval(unittest.TestCase):
+    def test_original_and_normalized_query_rankings_are_fused(self):
+        from unittest.mock import patch
+        from core.hybrid_retriever import hybrid_retrieve_multi_query
+
+        first = [Document(page_content="first"), Document(page_content="shared")]
+        second = [Document(page_content="shared"), Document(page_content="second")]
+        with patch(
+            "core.hybrid_retriever.hybrid_retrieve",
+            side_effect=[first, second],
+        ) as search:
+            results = hybrid_retrieve_multi_query(
+                ["सेल्फ अटेंशन क्या है?", "What is self-attention?"],
+                object(),
+                object(),
+                top_n=5,
+            )
+
+        self.assertEqual([doc.page_content for doc in results], ["shared", "first", "second"])
+        self.assertEqual(search.call_count, 2)
+
+    def test_single_query_keeps_the_existing_hybrid_path_unchanged(self):
+        from unittest.mock import patch
+        from core.hybrid_retriever import hybrid_retrieve_multi_query
+
+        expected = [Document(page_content="one")]
+        with patch(
+            "core.hybrid_retriever.hybrid_retrieve",
+            return_value=expected,
+        ) as search:
+            results = hybrid_retrieve_multi_query(
+                ["What is BM25?", " what is bm25? "],
+                object(),
+                object(),
+            )
+
+        self.assertEqual(results, expected)
+        search.assert_called_once()
+        self.assertEqual(search.call_args.args[0], "What is BM25?")
+
+    def test_one_variant_failure_does_not_discard_other_results(self):
+        from unittest.mock import patch
+        from core.hybrid_retriever import hybrid_retrieve_multi_query
+
+        expected = [Document(page_content="english evidence")]
+        with patch(
+            "core.hybrid_retriever.hybrid_retrieve",
+            side_effect=[RuntimeError("dense and BM25 unavailable"), expected],
+        ):
+            results = hybrid_retrieve_multi_query(
+                ["हिंदी query", "English query"],
+                object(),
+                object(),
+            )
+
+        self.assertEqual(results, expected)
