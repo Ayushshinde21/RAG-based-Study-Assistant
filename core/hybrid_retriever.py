@@ -161,3 +161,70 @@ def hybrid_retrieve(
         bm25_weight=bm25_weight,
     )
     return merged[:max(0, int(top_n))]
+
+
+
+def hybrid_retrieve_multi_query(
+    queries: list[str] | tuple[str, ...],
+    dense_retriever,
+    bm25_retriever,
+    top_n: int = 20,
+) -> list[Document]:
+    """Search original and normalized query variants, then fuse their rankings.
+
+    Each variant still uses the existing dense + BM25 + RRF pipeline. A failed
+    variant does not discard results from another variant; an empty or single
+    variant behaves like the original hybrid_retrieve path.
+    """
+    if top_n <= 0:
+        return []
+
+    variants: list[str] = []
+    seen: set[str] = set()
+    for raw_query in queries or ():
+        query = str(raw_query or "").strip()
+        key = query.casefold()
+        if query and key not in seen:
+            seen.add(key)
+            variants.append(query)
+        if len(variants) >= 3:
+            break
+
+    if not variants:
+        return []
+    if len(variants) == 1:
+        return hybrid_retrieve(
+            variants[0],
+            dense_retriever,
+            bm25_retriever,
+            top_n=top_n,
+        )
+
+    rankings: list[list[Document]] = []
+    for query in variants:
+        try:
+            result = hybrid_retrieve(
+                query,
+                dense_retriever,
+                bm25_retriever,
+                top_n=top_n,
+            )
+        except Exception as exc:
+            LOGGER.warning(
+                "Hybrid retrieval failed for one multilingual query variant; preserving other variants: %s",
+                exc,
+            )
+            continue
+        if result:
+            rankings.append(result)
+
+    if not rankings:
+        return []
+    if len(rankings) == 1:
+        return rankings[0][:top_n]
+
+    rank_constant = _configured_int("RAG_RRF_RANK_CONSTANT", 60, 1, 200)
+    fused = rankings[0]
+    for ranking in rankings[1:]:
+        fused = reciprocal_rank_fusion(fused, ranking, k=rank_constant)
+    return fused[:top_n]

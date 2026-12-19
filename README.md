@@ -48,6 +48,14 @@ Install `requirements.txt` locally (or `requirements-cloud.txt` in the Docker im
 
 Run `python scripts/check_groq.py` to check Groq key/model availability. Gemini authentication and model access are confirmed on the first Gemini API call. Check the live Gemini Rate Limits page for your project and set `GEMINI_TPM_BUDGET`, `GEMINI_RPM_BUDGET`, `GEMINI_TPD_BUDGET`, and `GEMINI_RPD_BUDGET` no higher than the limits shown there. The values in `.env.example` are app-side pacing defaults, not Google quota guarantees.
 
+## Multilingual chat retrieval and answer language
+
+Chat accepts English, Hindi, and Hinglish questions. In Auto mode, the answer language is detected from the current question: Devanagari Hindi receives a Hindi answer in Devanagari, Romanized Hindi receives a Hinglish answer in Latin script, and English receives an English answer. The English, Hindi, and Hinglish settings remain available as explicit overrides.
+
+For Hindi/Hinglish retrieval, the chat path asks the existing Groq Chat model to create concise English retrieval-only variants while preserving technical terms, acronyms, identifiers, negation, and question intent. Both the student's original query and the English-normalized variant go through the existing dense retrieval + BM25 + RRF path; their rankings are fused before the existing CrossEncoder reranker. The original question remains unchanged in the generation prompt and chat history, and retrieved source labels/citations continue to refer to the original passages. If normalization is disabled, malformed, unavailable, or fails due to provider capacity, retrieval falls back to the original query without failing the chat request.
+
+This is deliberately not an embedding-model or vector-schema migration. Existing ChromaDB/PostgreSQL vectors, collection dimensions, BM25 indexing, CrossEncoder configuration, lecture data, and saved conversations do not need to be rebuilt. Set RAG_MULTILINGUAL_QUERY_REWRITE=0 to disable the optional query-rewrite call. RAG_MULTILINGUAL_QUERY_MAX_OUTPUT_TOKENS bounds its output, and RAG_MULTILINGUAL_QUERY_CACHE_SIZE bounds the per-chat-engine in-memory cache.
+
 ## Summary and detailed-notes reliability
 
 - Summary and Detailed Notes each select up to the 50 highest-priority chunks. Selection uses dense retrieval, BM25, RRF and CrossEncoder reranking, then preserves coverage across the full lecture and original source order. One content-fingerprinted ranking cache is shared by both features and the shared evidence-map pass.
