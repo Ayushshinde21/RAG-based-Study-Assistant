@@ -93,7 +93,7 @@ class TestMultilingualQueryRewriteHelpers(unittest.TestCase):
 
     def test_parser_corrects_term_case_without_duplicating_the_term(self):
         retrieval, relevance = parse_multilingual_query_rewrite(
-            "RETRIEVAL_QUERY: what is self-attention?\\n"
+            "RETRIEVAL_QUERY: what is self-attention?\n"
             "RELEVANCE_QUERY: explain self-attention",
             "Self-attention kya hota hai?",
             "Self-attention kya hai?",
