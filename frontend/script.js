@@ -2389,6 +2389,7 @@ const messageSourcesHtml = (m) => appSettings.showSources && m.sources?.length ?
       ].filter(Boolean).join(" · ");
       return `<article class="source-item">
         <div class="source-item-head"><span>PASSAGE ${String(sourceIndex + 1).padStart(2, "0")} · ${sourceType}</span>${source.time ? `<b>${ico("clock")} ${esc(source.time)}</b>` : ""}</div>
+        <div class="source-item-provenance">Citation label: [Chunk ${esc(source.prompt_chunk ?? (sourceIndex + 1))}]</div>
         ${location ? `<div class="source-item-provenance">${esc(location)}</div>` : ""}
         <p>${esc(source.text)}</p>
         <div class="source-item-actions"><button type="button" class="source-copy-button" data-copy-source="${sourceIndex}">${ico("clipboard-check")} Copy passage</button></div>

@@ -2638,7 +2638,7 @@ class ChatRequest(BaseModel):
 def source_payload(docs) -> list[dict]:
     """Serialize retrieved passages with their original source locations."""
     payload = []
-    for doc in docs:
+    for prompt_index, doc in enumerate(docs, start=1):
         metadata = doc.metadata or {}
         text = doc.page_content
         filename = metadata.get("filename") or metadata.get("source")
@@ -2663,6 +2663,9 @@ def source_payload(docs) -> list[dict]:
             timestamp = time_match.group(0)[1:-1] if time_match else None
 
         payload.append({
+            # This one-based index is the exact [Chunk N] label used in the
+            # generation prompt. Keep original chunk_id separately as provenance.
+            "prompt_chunk": prompt_index,
             "text": text,
             "time": timestamp,
             "source": (metadata.get("source") if metadata.get("source") != "unknown" else None) or filename,
