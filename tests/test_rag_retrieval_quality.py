@@ -81,6 +81,30 @@ class TestRagRetrievalQuality(unittest.TestCase):
         ]
         self.assertFalse(_retrieval_has_weak_support("सेल्फ अटेंशन क्या है?", docs))
 
+    def test_translated_hindi_query_does_not_reject_english_only_evidence(self):
+        docs = [
+            (-2.4, Document(page_content="Self-attention weighs relationships between tokens.")),
+        ]
+        self.assertFalse(
+            _retrieval_has_weak_support(
+                "What is self-attention?",
+                docs,
+                original_query="सेल्फ अटेंशन क्या है?",
+            )
+        )
+
+    def test_translated_hinglish_query_does_not_reject_hindi_script_evidence(self):
+        docs = [
+            (-2.4, Document(page_content="सेल्फ अटेंशन में tokens के बीच संबंधों को महत्व दिया जाता है।")),
+        ]
+        self.assertFalse(
+            _retrieval_has_weak_support(
+                "What is self-attention?",
+                docs,
+                original_query="Self-attention kya hota hai?",
+            )
+        )
+
     def test_prompt_requires_direct_evidence_and_fallback(self):
         prompt = build_prompt("Explain this", [], "")
         self.assertIn(DEFAULT_FALLBACK, prompt)

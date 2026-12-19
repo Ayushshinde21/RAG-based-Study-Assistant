@@ -371,7 +371,11 @@ def _prune_distant_weak_passages(
     return kept
 
 
-def _retrieval_has_weak_support(query: str, scored_docs: list[tuple[float | None, Document]]) -> bool:
+def _retrieval_has_weak_support(
+    query: str,
+    scored_docs: list[tuple[float | None, Document]],
+    original_query: str | None = None,
+) -> bool:
     """Conservative low-support guard for obvious topic mismatches.
 
     It only rejects when lexical overlap is absent/very weak *and* the active
@@ -392,10 +396,16 @@ def _retrieval_has_weak_support(query: str, scored_docs: list[tuple[float | None
         return False
     context_text = "\n".join(doc.page_content or "" for _, doc in scored_docs)
     query_has_devanagari = bool(re.search(r"[\u0900-\u097f]", query))
+    original_query = str(original_query or "")
+    original_has_devanagari = bool(re.search(r"[\u0900-\u097f]", original_query))
+    original_is_hinglish = detect_query_language(original_query) == "hinglish"
     context_has_devanagari = bool(re.search(r"[\u0900-\u097f]", context_text))
-    if query_has_devanagari and not context_has_devanagari:
-        # Lexical overlap and an English-only cross-encoder are not reliable
-        # grounds for rejecting a Hindi query against English lecture material.
+    if (
+        (query_has_devanagari or original_has_devanagari) and not context_has_devanagari
+    ) or (original_is_hinglish and context_has_devanagari):
+        # The configured CrossEncoder is English-oriented. Do not let its low
+        # cross-script score reject Hindi/Hinglish questions against a lecture
+        # written in the other script.
         return False
     context_terms = set()
     for _, doc in scored_docs:
@@ -739,7 +749,11 @@ class RAGEngine:
             LOGGER.exception("RAG retrieval failed; returning a grounded fallback")
             return []
 
-        if _retrieval_has_weak_support(translated_relevance_query, reranked):
+        if _retrieval_has_weak_support(
+            translated_relevance_query,
+            reranked,
+            original_query=relevance_query,
+        ):
             LOGGER.info("RAG relevance guard rejected a low-overlap, low-reranker-score result set")
             return []
         reranked = _prune_distant_weak_passages(translated_relevance_query, reranked)
