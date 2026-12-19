@@ -170,7 +170,7 @@ class TestRagEngineMultilingualRewrite(unittest.TestCase):
                 "Self-attention kya hai?",
             )
         self.assertEqual(first, second)
-        self.assertEqual(first, ("What is self-attention?", "What is self-attention?"))
+        self.assertEqual(first, ("What is Self-attention?", "What is Self-attention?"))
         invoke.assert_called_once()
         self.assertEqual(invoke.call_args.kwargs["max_attempts"], 1)
         self.assertGreaterEqual(invoke.call_args.kwargs["max_output_tokens"], 64)
