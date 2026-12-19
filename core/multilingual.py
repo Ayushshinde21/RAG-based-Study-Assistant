@@ -175,7 +175,7 @@ def _clean_rewritten_query(value: str) -> str:
 
 def _restore_protected_terms(rewritten: str, original: str) -> str:
     terms = extract_protected_terms(original)
-    missing = [term for term in terms if term.casefold() not in rewritten.casefold()]
+    missing = [term for term in terms if term not in rewritten]
     if missing:
         rewritten = (rewritten.rstrip() + " " + " ".join(missing)).strip()
     return rewritten
