@@ -35,6 +35,20 @@ class TestMultilingualLanguageHandling(unittest.TestCase):
             "RAG क्या है?",
         )
 
+    def test_english_technical_terms_do_not_turn_devanagari_hindi_into_hinglish(self):
+        self.assertEqual(
+            detect_query_language("Machine Learning में overfitting क्या होता है?"),
+            "hindi",
+        )
+
+    def test_protects_lowercase_domain_terms_and_multiword_concepts(self):
+        terms = extract_protected_terms(
+            "machine learning में overfitting और vector database क्या है?"
+        )
+        self.assertIn("machine learning", terms)
+        self.assertIn("overfitting", terms)
+        self.assertIn("vector database", terms)
+
     def test_explicit_response_language_overrides_detection(self):
         self.assertEqual(resolve_response_language("What is RAG?", "Hindi"), "Hindi")
         self.assertEqual(resolve_response_language("क्या है?", "English"), "English")

@@ -43,6 +43,33 @@ _PROTECTED_TERM_PATTERNS = (
     re.compile(r"(?<![A-Za-z0-9_])[A-Za-z][A-Za-z0-9]*(?:\+\+|#)(?![A-Za-z0-9_])"),
 )
 
+_DOMAIN_TERMS = (
+    "retrieval augmented generation", "natural language processing",
+    "cosine similarity", "gradient descent", "machine learning",
+    "deep learning", "neural networks", "neural network", "data science",
+    "vector database", "vector databases", "vector store", "vector stores",
+    "self-attention", "self attention", "cross encoder", "cross-encoder",
+    "sentence transformers", "sentence-transformers", "scikit-learn",
+    "cosine distance", "backpropagation", "regularization", "overfitting",
+    "underfitting", "tokenization", "embeddings", "embedding", "reranking",
+    "reranker", "transformers", "transformer", "blockchain", "consensus",
+    "attention", "token", "tokens", "FastAPI", "LangChain", "ChromaDB",
+    "PostgreSQL", "SQLite", "pgvector", "Hugging Face", "PyTorch",
+    "TensorFlow", "NumPy", "Pandas", "Matplotlib", "Seaborn", "Whisper",
+    "Gemini", "Groq", "RAGAS", "Chroma", "FAISS", "Pinecone", "Qdrant",
+    "Milvus", "Redis", "Docker", "Kubernetes", "React", "Node.js",
+    "JavaScript", "Python", "Java", "Django", "Flask", "GitHub", "Git",
+    "BM25", "TF-IDF", "TFIDF", "HNSW", "RRF", "CNN", "RNN", "LSTM",
+    "NLP", "LLM", "GPU", "CPU", "API", "HTTP", "SQL", "JSON", "XML",
+    "HTML", "CSS", "C++", "C#", "K-means", "Query", "Key", "Value",
+)
+_DOMAIN_TERM_PATTERN = re.compile(
+    r"(?<![A-Za-z0-9_])(?:"
+    + "|".join(re.escape(term) for term in sorted(_DOMAIN_TERMS, key=len, reverse=True))
+    + r")(?![A-Za-z0-9_])",
+    re.IGNORECASE,
+)
+
 
 def normalize_multilingual_text(value: str) -> str:
     """Apply conservative Unicode and whitespace normalization without translation."""
@@ -66,18 +93,24 @@ def detect_query_language(query: str) -> str:
     if not text:
         return "english"
 
-    devanagari_count = len(_DEVANAGARI_PATTERN.findall(text))
-    latin_count = len(_LATIN_PATTERN.findall(text))
     latin_words = {word.casefold() for word in _LATIN_WORD_PATTERN.findall(text)}
     has_hinglish_markers = bool(latin_words & _HINGLISH_MARKERS)
 
     if has_hinglish_markers:
         return "hinglish"
+
+    # Ignore technical vocabulary when estimating the script of the natural-
+    # language part. English terminology in a Hindi question must not force
+    # the answer into Romanized Hinglish.
+    natural_language_text = _DOMAIN_TERM_PATTERN.sub(" ", text)
+    natural_language_text = re.sub(r"[A-Z][A-Z0-9]{1,}", " ", natural_language_text)
+    devanagari_count = len(_DEVANAGARI_PATTERN.findall(natural_language_text))
+    latin_count = len(_LATIN_PATTERN.findall(natural_language_text))
     if devanagari_count:
         if latin_count and devanagari_count / max(1, devanagari_count + latin_count) < 0.45:
             return "hinglish"
         return "hindi"
-    return "hinglish" if has_hinglish_markers else "english"
+    return "english"
 
 
 def resolve_response_language(query: str, preference: str | None = "auto") -> str:
@@ -101,6 +134,8 @@ def extract_protected_terms(text: str) -> list[str]:
     for pattern in _PROTECTED_TERM_PATTERNS:
         for match in pattern.finditer(source):
             found.append((match.start(), match.end(), match.group(0)))
+    for match in _DOMAIN_TERM_PATTERN.finditer(source):
+        found.append((match.start(), match.end(), match.group(0)))
     found.sort(key=lambda item: (item[0], -(item[1] - item[0])))
 
     result: list[str] = []
