@@ -77,6 +77,16 @@ class TestMultilingualQueryRewriteHelpers(unittest.TestCase):
         self.assertIn("self-attention", retrieval)
         self.assertIn("BM25", relevance)
 
+    def test_parser_corrects_term_case_without_duplicating_the_term(self):
+        retrieval, relevance = parse_multilingual_query_rewrite(
+            "RETRIEVAL_QUERY: what is self-attention?\\n"
+            "RELEVANCE_QUERY: explain self-attention",
+            "Self-attention kya hota hai?",
+            "Self-attention kya hai?",
+        )
+        self.assertEqual(retrieval.count("Self-attention"), 1)
+        self.assertEqual(relevance.count("Self-attention"), 1)
+
     def test_parser_restores_exact_original_term_capitalization(self):
         retrieval, relevance = parse_multilingual_query_rewrite(
             "RETRIEVAL_QUERY: what is bm25?\n"

@@ -175,7 +175,22 @@ def _clean_rewritten_query(value: str) -> str:
 
 def _restore_protected_terms(rewritten: str, original: str) -> str:
     terms = extract_protected_terms(original)
-    missing = [term for term in terms if term not in rewritten]
+    missing = []
+    for term in terms:
+        boundary_pattern = (
+            r"(?<![A-Za-z0-9_])"
+            + re.escape(term)
+            + r"(?![A-Za-z0-9_])"
+        )
+        if re.search(boundary_pattern, rewritten, flags=re.IGNORECASE):
+            rewritten = re.sub(
+                boundary_pattern,
+                lambda _match, exact=term: exact,
+                rewritten,
+                flags=re.IGNORECASE,
+            )
+        else:
+            missing.append(term)
     if missing:
         rewritten = (rewritten.rstrip() + " " + " ".join(missing)).strip()
     return rewritten
