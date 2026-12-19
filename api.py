@@ -57,15 +57,6 @@ TITLES_PATH = "lecture_titles.json"
 # YouTube blocks downloads from cloud servers (HTTP 403), so the hosted build sets this to 0.
 YOUTUBE_ENABLED = os.getenv("YOUTUBE_ENABLED", "1") == "1"
 
-
-def _rag_retrieval_candidates() -> int:
-    """Use one bounded candidate-pool size for lecture indexing and runtime loads."""
-    try:
-        configured = int(os.getenv("RAG_RETRIEVAL_CANDIDATES", "20"))
-    except (TypeError, ValueError):
-        configured = 20
-    return max(5, min(configured, 60))
-
 @asynccontextmanager
 async def lifespan(_app):
     if os.getenv("VECTOR_STORE_BACKEND", "chroma").strip().lower() == "postgres":
@@ -80,8 +71,7 @@ async def lifespan(_app):
     # On Cloud Run (WARMUP=1) load every model before the first request.
     if os.getenv("WARMUP") == "1":
         import utils.transcriber  # noqa: F401
-        from core.reranker import warmup_reranker
-        warmup_reranker()
+        import core.reranker      # noqa: F401
         from core.vector_store import get_embeddings
         get_embeddings()
     stop_event = threading.Event()
@@ -358,10 +348,9 @@ MAX_RUNTIME_LECTURES = max(1, int(os.getenv("MAX_RUNTIME_LECTURES", "8")))
 MAX_GENERATED_CONTENT_CACHE = max(1, int(os.getenv("MAX_GENERATED_CONTENT_CACHE", "64")))
 GENERATION_LOCKS: dict[tuple[str, str], threading.Lock] = {}
 GENERATION_LOCKS_LOCK = threading.Lock()
-RAG_PHASE1_BUILD_VERSION = "2026-12-19-phase1-rag-quality-v1"
-GENERATION_CACHE_VERSION = "2026-12-19-rag-retrieval-quiz-quality-v3"
-SUMMARY_NOTES_CACHE_VERSION = "2026-12-19-source-traceable-study-material-v6"
-LECTURE_MAP_CACHE_VERSION = "2026-12-19-shared-evidence-map-source-traceability-v3"
+GENERATION_CACHE_VERSION = "2026-12-07-rag-hybrid-importance-top50-top100-v2"
+SUMMARY_NOTES_CACHE_VERSION = "2026-12-07-gemini-shared-map-progressive-top50-v5"
+LECTURE_MAP_CACHE_VERSION = "2026-12-07-shared-evidence-map-top50-v2"
 GENERATION_JOB_POLL_SECONDS = max(0.25, float(os.getenv("GENERATION_JOB_POLL_SECONDS", "1.5")))
 GENERATION_JOB_LEASE_SECONDS = max(120, int(os.getenv("GENERATION_JOB_LEASE_SECONDS", "300")))
 GENERATION_MAX_CONCURRENT_JOBS = max(1, min(4, int(os.getenv("GENERATION_MAX_CONCURRENT_JOBS", "2"))))
@@ -754,7 +743,6 @@ def _generation_job_dedupe_key(owner_user_id: int, lecture_id: str, job_type: st
         str(owner_user_id), str(lecture_id), job_type, source_hash,
         model_config["task"], model_config.get("provider", "groq"),
         model_config["model"], model_config["reasoning_effort"],
-        RAG_PHASE1_BUILD_VERSION,
     ))
     return hashlib.sha256(dedupe_payload.encode("utf-8")).hexdigest()
 
@@ -1045,12 +1033,7 @@ def get_runtime(lecture_id: str) -> dict:
             docs = get_all_docs_from_store(vs)
             if not docs:
                 raise RuntimeError("The saved index for this lecture is empty or missing.")
-            candidate_k = _rag_retrieval_candidates()
-            rt = {
-                "docs": docs,
-                "dense": get_dense_retriever(vs, k=candidate_k),
-                "bm25": build_bm25_retriever(docs, k=candidate_k),
-            }
+            rt = {"docs": docs, "dense": get_dense_retriever(vs, k=10), "bm25": build_bm25_retriever(docs, k=10)}
         except HTTPException:
             raise
         except Exception as e:
@@ -1233,13 +1216,11 @@ def run_job(
                 collection_name=collection,
                 owner_user_id=owner_user_id,
             )
-            candidate_k = _rag_retrieval_candidates()
-            dense = get_dense_retriever(vector_store, k=candidate_k)
-            bm25 = build_bm25_retriever(docs, k=candidate_k)
+            dense = get_dense_retriever(vector_store, k=10)
+            bm25 = build_bm25_retriever(docs, k=10)
 
             set_step(job, 4)
-            from core.reranker import warmup_reranker
-            warmup_reranker()
+            import core.reranker  # noqa: F401  (import loads the model)
 
             set_step(job, 5)
             fallback_source = audio_path or source
@@ -1355,9 +1336,8 @@ def run_document_job(job_id: str, uploaded_files: list[dict], owner_user_id: int
                 collection_name=collection_name,
                 owner_user_id=owner_user_id,
             )
-            candidate_k = _rag_retrieval_candidates()
-            dense = get_dense_retriever(vector_store, k=candidate_k)
-            bm25 = build_bm25_retriever(all_docs, k=candidate_k)
+            dense = get_dense_retriever(vector_store, k=10)
+            bm25 = build_bm25_retriever(all_docs, k=10)
 
             job.update(step=4, stage="Saving the document study workspace")
             stems = [os.path.splitext(name)[0] for name in indexed_filenames]
@@ -2638,7 +2618,7 @@ class ChatRequest(BaseModel):
 def source_payload(docs) -> list[dict]:
     """Serialize retrieved passages with their original source locations."""
     payload = []
-    for prompt_index, doc in enumerate(docs, start=1):
+    for doc in docs:
         metadata = doc.metadata or {}
         text = doc.page_content
         filename = metadata.get("filename") or metadata.get("source")
@@ -2663,9 +2643,6 @@ def source_payload(docs) -> list[dict]:
             timestamp = time_match.group(0)[1:-1] if time_match else None
 
         payload.append({
-            # This one-based index is the exact [Chunk N] label used in the
-            # generation prompt. Keep original chunk_id separately as provenance.
-            "prompt_chunk": prompt_index,
             "text": text,
             "time": timestamp,
             "source": (metadata.get("source") if metadata.get("source") != "unknown" else None) or filename,

@@ -12,14 +12,13 @@ from __future__ import annotations
 import copy
 import hashlib
 import math
-import os
 import re
 import threading
 from collections import Counter, OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
-CHUNK_SELECTION_VERSION = "rag-hybrid-multilingual-bm25-weighted-rrf-lazy-crossencoder-topk-v5"
+CHUNK_SELECTION_VERSION = "rag-hybrid-rrf-crossencoder-topk-v3-cached-two-query"
 SUMMARY_TOP_K = 50
 DETAILED_NOTES_TOP_K = 50
 
@@ -271,25 +270,7 @@ def _rag_importance_scores(
     def search_one(query: str):
         dense_results = _dense_search(dense_retriever, query, candidate_k)
         bm25_results = _bm25_search(bm25_retriever, query, candidate_k)
-        try:
-            dense_weight = max(0.0, min(5.0, float(os.getenv("RAG_DENSE_RRF_WEIGHT", "1.0"))))
-        except (TypeError, ValueError):
-            dense_weight = 1.0
-        try:
-            bm25_weight = max(0.0, min(5.0, float(os.getenv("RAG_BM25_RRF_WEIGHT", "1.0"))))
-        except (TypeError, ValueError):
-            bm25_weight = 1.0
-        try:
-            rank_constant = max(1, min(200, int(os.getenv("RAG_RRF_RANK_CONSTANT", "60"))))
-        except (TypeError, ValueError):
-            rank_constant = 60
-        return reciprocal_rank_fusion(
-            dense_results,
-            bm25_results,
-            k=rank_constant,
-            dense_weight=dense_weight,
-            bm25_weight=bm25_weight,
-        )
+        return reciprocal_rank_fusion(dense_results, bm25_results)
 
     with ThreadPoolExecutor(max_workers=min(2, len(IMPORTANCE_QUERIES)), thread_name_prefix="importance-search") as pool:
         query_results = list(pool.map(search_one, IMPORTANCE_QUERIES))
@@ -310,17 +291,13 @@ def _rag_importance_scores(
 
     cross_percentiles: dict[tuple, float] = {}
     try:
-        from core.reranker import rerank_with_scores
-        cross_scored = rerank_with_scores(
+        from core.reranker import rerank
+        cross_ranked = rerank(
             IMPORTANCE_RERANK_QUERY,
             candidates,
             top_n=len(candidates),
         )
-        # A fail-open reranker returns (None, doc) pairs in RRF order. Do not
-        # mistake that fallback order for an actual CrossEncoder relevance score.
-        cross_ranked = [doc for score, doc in cross_scored if score is not None]
-        if cross_ranked:
-            cross_percentiles = _percentile_scores(cross_ranked)
+        cross_percentiles = _percentile_scores(cross_ranked)
     except Exception as exc:
         print(f"Importance CrossEncoder unavailable; using hybrid RRF ranking: {exc}")
 
@@ -333,11 +310,7 @@ def _rag_importance_scores(
         local_score = local_percentiles.get(key, 0.0)
         rrf_score = rrf_percentiles.get(key, 0.0)
         cross_score = cross_percentiles.get(key, 0.0)
-        if cross_percentiles:
-            final_scores.append(0.20 * local_score + 0.40 * rrf_score + 0.40 * cross_score)
-        else:
-            # Renormalize the available signals when CrossEncoder is disabled or unavailable.
-            final_scores.append((0.20 * local_score + 0.40 * rrf_score) / 0.60)
+        final_scores.append(0.20 * local_score + 0.40 * rrf_score + 0.40 * cross_score)
 
     print(
         f"Importance retrieval: {len(IMPORTANCE_QUERIES)} parallel dense/BM25 queries; "

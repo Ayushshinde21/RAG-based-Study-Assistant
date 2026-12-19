@@ -78,8 +78,6 @@ class TestStructuredSourceMetadata(unittest.TestCase):
 
         payload = source_payload(docs)
 
-        self.assertEqual(payload[0]["prompt_chunk"], 1)
-        self.assertEqual(payload[1]["prompt_chunk"], 2)
         self.assertEqual(payload[0]["filename"], "regularization.pdf")
         self.assertEqual(payload[0]["source_type"], "lecturer_material")
         self.assertEqual(payload[0]["page_number"], 12)

@@ -3,7 +3,7 @@ import unittest
 from unittest.mock import patch
 
 from langchain_core.documents import Document
-from features.quiz_generator import build_quiz_prompt, generate_quiz, rebalance_answer_positions
+from features.quiz_generator import build_quiz_prompt, generate_quiz
 
 
 class TestQuizPrompt(unittest.TestCase):
@@ -59,8 +59,7 @@ class TestQuizPrompt(unittest.TestCase):
             )
 
         self.assertEqual(len(questions), 1)
-        correct_label = questions[0]["answer"]
-        self.assertEqual(questions[0]["options"][correct_label], "Data and links to child nodes")
+        self.assertEqual(questions[0]["answer"], "A")
         self.assertIn('"questions": [', fake_llm.prompt)
 
     def test_quiz_samples_across_full_lecture_instead_of_only_opening_chunks(self):
@@ -88,29 +87,10 @@ class TestQuizPrompt(unittest.TestCase):
             questions = generate_quiz(docs, num_questions=1)
 
         self.assertEqual(len(questions), 1)
-        correct_label = questions[0]["answer"]
-        self.assertEqual(questions[0]["options"][correct_label], "Beginning")
         prompt = captured["prompt"]
         self.assertIn("QUIZ_CHUNK_00", prompt)
         self.assertIn("QUIZ_CHUNK_59", prompt)
         self.assertNotIn("QUIZ_CHUNK_01:", prompt)
-
-    def test_answer_positions_are_balanced_without_changing_correct_answers(self):
-        questions = []
-        for index in range(7):
-            questions.append({
-                "question": f"Question {index}",
-                "options": {"A": "right", "B": "wrong 1", "C": "wrong 2", "D": "wrong 3"},
-                "answer": "A",
-                "explanation": "Lecture support",
-            })
-
-        result = rebalance_answer_positions(questions, rng=__import__("random").Random(11))
-        positions = [question["answer"] for question in result]
-        self.assertEqual(max(positions.count(label) for label in "ABCD") - min(positions.count(label) for label in "ABCD"), 1)
-        for question in result:
-            self.assertEqual(question["options"][question["answer"]], "right")
-            self.assertEqual(set(question["options"]), set("ABCD"))
 
 
 if __name__ == "__main__":

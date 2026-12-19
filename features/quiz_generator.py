@@ -1,5 +1,4 @@
 import json
-import random
 
 from core.llm import (
     TokenBudgetError,
@@ -31,8 +30,6 @@ def build_quiz_prompt(lecture_text: str, num_questions: int) -> str:
                 },
                 "answer": "A",
                 "explanation": "Explanation based on the lecture.",
-                "difficulty": "easy",
-                "question_type": "recall",
             }
         ]
     }
@@ -41,13 +38,6 @@ def build_quiz_prompt(lecture_text: str, num_questions: int) -> str:
     return f"""You are an AI study assistant.
 Generate exactly {num_questions} multiple-choice questions from the lecture content below.
 Each question must have 4 options (A, B, C, D), exactly one correct answer, and a concise topic label (2-6 words) identifying the specific syllabus concept tested. Similar concepts must use consistent topic labels.
-
-QUESTION QUALITY
-- Vary cognitive demand: include recall/understanding questions, conceptual questions, and application or analysis questions when the lecture supports them. Aim for roughly 30% easy, 50% moderate, and 20% challenging questions; adapt naturally for very short quizzes.
-- Include a `difficulty` field (`easy`, `moderate`, or `challenging`) and a `question_type` field (`recall`, `conceptual`, `application`, or `analysis`).
-- Make distractors plausible but clearly incorrect according to the supplied lecture. Do not make the correct option consistently longer or more detailed than the distractors.
-- Explain why the answer is correct using only the lecture. Do not make explanations broader or more absolute than the source supports. Do not turn figurative statements about effort-related discomfort into advice to ignore injury, illness, or physical warning signs.
-- Do not rely on outside facts or assume a mechanism the lecture does not explain.
 
 Return ONLY a valid JSON object, with no explanation outside the JSON and no Markdown fences.
 The object must contain a top-level "questions" array, as shown in this example:
@@ -59,41 +49,6 @@ Use only information supported by the lecture content. Make the wrong options pl
 {lecture_text}
 
 --- JSON OUTPUT ---"""
-
-
-def rebalance_answer_positions(questions: list[dict], *, rng=None) -> list[dict]:
-    """Shuffle options and distribute correct-answer positions across A-D.
-
-    The question text, correct option value, distractor values and explanation
-    remain unchanged. The output remains compatible with the existing quiz API.
-    """
-    if not questions:
-        return questions
-
-    randomizer = rng or random.SystemRandom()
-    labels = ["A", "B", "C", "D"]
-    target_positions = [labels[index % len(labels)] for index in range(len(questions))]
-    randomizer.shuffle(target_positions)
-
-    for question, target in zip(questions, target_positions):
-        options = question.get("options") or {}
-        correct_label = question.get("answer")
-        correct_value = options.get(correct_label)
-        distractors = [options[label] for label in labels if label != correct_label and label in options]
-        randomizer.shuffle(distractors)
-
-        if correct_value is None or len(distractors) != 3:
-            # Validation catches malformed records; never silently corrupt one.
-            continue
-
-        reordered = {}
-        distractor_iter = iter(distractors)
-        for label in labels:
-            reordered[label] = correct_value if label == target else next(distractor_iter)
-        question["options"] = reordered
-        question["answer"] = target
-
-    return questions
 
 
 def generate_quiz(
@@ -184,17 +139,8 @@ def generate_quiz(
             # Optional metadata keeps cached/older quiz payloads compatible.
             topic = question.get("topic")
             question["topic"] = str(topic).strip()[:100] if isinstance(topic, str) and topic.strip() else ""
-            difficulty = str(question.get("difficulty", "moderate")).strip().lower()
-            question["difficulty"] = difficulty if difficulty in {"easy", "moderate", "challenging"} else "moderate"
-            question_type = str(question.get("question_type", "conceptual")).strip().lower()
-            question["question_type"] = question_type if question_type in {"recall", "conceptual", "application", "analysis"} else "conceptual"
-            explanation = question.get("explanation")
-            if not isinstance(explanation, str) or not explanation.strip():
-                raise ValueError("Every question must include a lecture-grounded explanation")
-            question["explanation"] = explanation.strip()[:1200]
 
-        questions = rebalance_answer_positions(questions)
-        print(f"Quiz generated! {len(questions)} questions; correct positions balanced")
+        print(f"Quiz generated! {len(questions)} questions")
         if on_progress:
             on_progress("Validating generated quiz questions", 90)
         return questions

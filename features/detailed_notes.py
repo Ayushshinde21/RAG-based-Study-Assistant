@@ -39,9 +39,7 @@ Requirements:
 - End with key terms, a quick revision checklist, and 5 self-check questions (do not provide the answers immediately after each question).
 - Use transcript and lecturer-provided materials. Do not invent lecture facts, citations, formulas, or code. If something important is referred to but not explained, say that the provided material does not specify it.
 - If transcript and lecturer material conflict, point out the discrepancy rather than silently choosing one.
-- SOURCE TRACEABILITY: Preserve exact source identifiers such as `[Evidence 004]` beside claims when the shared evidence map provides them. Use only identifiers present in the map; never invent or misapply evidence numbers. When source chunks rather than a map are supplied, use the actual source header/page/slide/timestamp where available.
-- Base every statement only on supplied excerpts. If an explanation is incomplete, explicitly say that the supplied material does not specify it; do not fill the gap with textbook knowledge.
-- The supplied material contains up to the 50 highest-priority chunks selected using dense retrieval, BM25, Reciprocal Rank Fusion, and CrossEncoder reranking. The selected chunks are distributed across the full lecture from beginning to end. Do not imply that omitted sections were reviewed."""
+- The supplied material contains up to the 50 highest-priority chunks selected using dense retrieval, BM25, Reciprocal Rank Fusion, and CrossEncoder reranking. The selected chunks are distributed across the full lecture from beginning to end. Base every statement only on these excerpts; do not imply that omitted sections were reviewed."""
 
 
 def _bounded_setting(name: str, default: int, minimum: int, maximum: int) -> int:
@@ -74,8 +72,7 @@ def generate_detailed_notes(
     if source_map:
         instruction = _detailed_notes_instruction() + (
             "\n\nUse the shared lecture evidence map below as the source of truth. Preserve source labels, "
-            "definitions, formulas, steps, examples, exceptions and distinctions. Keep exact [Evidence NNN] "
-            "identifiers beside supported claims; never invent identifiers. Do not add information "
+            "definitions, formulas, steps, examples, exceptions and distinctions. Do not add information "
             "that is not supported by the evidence map."
         )
         prompt = (
@@ -92,8 +89,6 @@ def generate_detailed_notes(
         )
         if not notes:
             raise RuntimeError("The AI returned empty detailed lecture notes. Please try again.")
-        from features.source_traceability import validate_evidence_references
-        notes = validate_evidence_references(notes, source_map)
         print(
             f"[PERF] Detailed Notes: shared-map generation={time.perf_counter() - total_started:.2f}s, "
             f"source-map chars={len(source_map)}"
