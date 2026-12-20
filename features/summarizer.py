@@ -738,10 +738,10 @@ def summarize(
 
     total_started = time.perf_counter()
 
-    # The shared evidence map is only supplied on the Gemini route. A summary written from
-    # the map is a summary of a compressed top-50-chunk selection, so on that route read
-    # the complete lecture instead (Gemini's context window comfortably holds it).
-    if source_map and _gemini_summary_selected() and _env_flag("SUMMARY_FULL_LECTURE", True):
+    # A summary written from the shared evidence map is a summary of a compressed
+    # top-50-chunk selection, so on the Gemini route read the complete lecture instead
+    # (Gemini's context window comfortably holds it). The map is then only a fallback.
+    if _gemini_summary_selected() and _env_flag("SUMMARY_FULL_LECTURE", True):
         lecture_text = _full_lecture_text(docs)
         max_full_chars = _env_int("SUMMARY_FULL_MAX_CHARS", 250_000, 20_000, 800_000)
         if 0 < len(lecture_text) <= max_full_chars:
@@ -775,7 +775,7 @@ def summarize(
                     f"lecture chars={len(lecture_text)}, output cap={output_tokens}"
                 )
                 return summary
-            print("Full-lecture summary skipped: the request exceeds the Gemini token budget; using the evidence map")
+            print("Full-lecture summary skipped: the request exceeds the Gemini token budget; using the fallback pipeline")
 
     if source_map:
         instruction = _summary_instruction() + (

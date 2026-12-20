@@ -648,12 +648,57 @@ def get_or_generate_content(lecture_id: str, content_kind: str, docs: list, gene
         return content
 
 
+def _full_lecture_generation_covers(docs: list) -> bool:
+    """True when Summary and Detailed Notes will each read the complete lecture themselves.
+
+    On the Gemini route they then do not use the shared evidence map, so building it
+    would only spend a model request. Mirrors the eligibility rules in
+    features.summarizer and features.detailed_notes.
+    """
+    from core.llm import get_task_provider, is_gemini_ready
+
+    def enabled(name: str) -> bool:
+        return os.getenv(name, "1").strip().lower() not in {"0", "false", "no", "off"}
+
+    def limit(name: str, default: int, minimum: int, maximum: int) -> int:
+        try:
+            return max(minimum, min(int(os.getenv(name, str(default))), maximum))
+        except (TypeError, ValueError):
+            return default
+
+    if not (enabled("SUMMARY_FULL_LECTURE") and enabled("DETAILED_NOTES_FULL_LECTURE")):
+        return False
+    if (
+        get_task_provider("summary") != "gemini"
+        or get_task_provider("detailed_notes") != "gemini"
+        or not is_gemini_ready()
+    ):
+        return False
+
+    from features.summarizer import _full_lecture_text
+    summary_chars = len(_full_lecture_text(docs))
+    notes_chars = sum(len(doc.page_content or "") for doc in docs if (doc.page_content or "").strip())
+    return (
+        0 < summary_chars <= limit("SUMMARY_FULL_MAX_CHARS", 250_000, 20_000, 800_000)
+        and 0 < notes_chars <= limit("DETAILED_NOTES_FULL_MAX_CHARS", 400_000, 50_000, 1_500_000)
+    )
+
+
 def _get_shared_lecture_map(lecture_id: str, docs: list, runtime: dict, owner_user_id: int | None = None, *, on_progress=None):
     """Return the reusable Gemini evidence map, or None for safe legacy fallback."""
     from core.llm import get_task_provider, is_gemini_ready
 
     if get_task_provider("lecture_map") != "gemini" or not is_gemini_ready():
         return None
+    try:
+        if _full_lecture_generation_covers(docs):
+            LOGGER.info(
+                "Shared lecture map skipped for %s: Summary and Detailed Notes read the complete lecture",
+                lecture_id,
+            )
+            return None
+    except Exception:
+        LOGGER.exception("Could not decide whether the shared lecture map is needed; building it")
     from features.lecture_map import build_lecture_map, lecture_map_is_eligible
     if not lecture_map_is_eligible(
         docs,
@@ -847,7 +892,7 @@ def _run_generation_job(job: dict) -> None:
             result = {"prepared": bool(shared_map)}
             if not shared_map:
                 LOGGER.info(
-                    "Shared evidence map was not used for lecture %s; Summary and Notes will use the bounded fallback pipeline",
+                    "Shared evidence map was not built for lecture %s; Summary and Notes will read the complete lecture or use the bounded fallback pipeline",
                     lecture_id,
                 )
         elif job_type == "summary":

@@ -153,11 +153,58 @@ class TestSummaryBehavior(unittest.TestCase):
                 for i in range(40)]
         class FakeLLM:
             pass
-        with mock.patch("features.summarizer.get_llm", return_value=FakeLLM()):
+        with mock.patch("features.summarizer._gemini_summary_selected", return_value=False), \
+             mock.patch("features.summarizer.get_llm", return_value=FakeLLM()):
             with mock.patch("features.summarizer.invoke_with_retry", side_effect=lambda _llm, prompt, **kwargs: "# Interim notes" if "SECTION SOURCE MATERIAL" in prompt else "# Complete lecture summary") as invoke:
                 result = summarize(docs, max_chars=2_500)
         self.assertEqual(result, "# Complete lecture summary")
         self.assertGreater(invoke.call_count, 2)
+
+
+@unittest.skipUnless(HAS_SUMMARY_RUNTIME, "LangChain runtime dependencies are not installed")
+class TestSummaryFullLectureRoute(unittest.TestCase):
+    @staticmethod
+    def _docs(count=40):
+        return [Document(page_content=f"FULL_MARKER_{i:03d}" + (" x" * 700),
+                         metadata={"source_type": "lecture_transcript", "filename": "lecture.txt"})
+                for i in range(count)]
+
+    def test_gemini_route_reads_the_whole_lecture_even_without_an_evidence_map(self):
+        prompts = []
+
+        def fake_invoke(_llm, prompt, **kwargs):
+            prompts.append(prompt)
+            return "# Full lecture summary"
+
+        with mock.patch("features.summarizer._gemini_summary_selected", return_value=True), \
+             mock.patch("features.summarizer.prompt_fits_token_budget", return_value=True), \
+             mock.patch("features.summarizer.get_llm", return_value=object()), \
+             mock.patch("features.summarizer.invoke_with_retry", side_effect=fake_invoke):
+            result = summarize(self._docs())
+        self.assertEqual(result, "# Full lecture summary")
+        self.assertEqual(len(prompts), 1)
+        for index in range(40):
+            self.assertIn(f"FULL_MARKER_{index:03d}", prompts[0])
+
+    def test_lecture_over_the_size_limit_uses_the_batched_pipeline(self):
+        with mock.patch.dict("os.environ", {"SUMMARY_FULL_MAX_CHARS": "20000"}), \
+             mock.patch("features.summarizer._gemini_summary_selected", return_value=True), \
+             mock.patch("features.summarizer.get_llm", return_value=object()), \
+             mock.patch("features.summarizer.invoke_with_retry", side_effect=lambda _l, prompt, **kw: "# Interim" if "SECTION SOURCE MATERIAL" in prompt else "# Batched summary") as invoke:
+            result = summarize(self._docs(), max_chars=2_500)
+        self.assertEqual(result, "# Batched summary")
+        self.assertGreater(invoke.call_count, 2)
+
+    def test_full_lecture_can_be_switched_off_to_use_the_evidence_map(self):
+        prompts = []
+        with mock.patch.dict("os.environ", {"SUMMARY_FULL_LECTURE": "0"}), \
+             mock.patch("features.summarizer._gemini_summary_selected", return_value=True), \
+             mock.patch("features.summarizer.get_llm", return_value=object()), \
+             mock.patch("features.summarizer.invoke_with_retry", side_effect=lambda _l, prompt, **kw: prompts.append(prompt) or "# From the map"):
+            result = summarize(self._docs(), source_map="THE_EVIDENCE_MAP")
+        self.assertEqual(result, "# From the map")
+        self.assertIn("THE_EVIDENCE_MAP", prompts[0])
+        self.assertNotIn("FULL_MARKER_", prompts[0])
 
 
 class TestSummaryFormulaPresentation(unittest.TestCase):
