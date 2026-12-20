@@ -14,6 +14,151 @@ _TIMESTAMP_PATTERN = re.compile(
     r"\[(?:(\d{1,3}):)?([0-5]?\d):([0-5]\d)\]"
 )
 
+# ── Transcript cleaning ───────────────────────────────────────────────────────
+# YouTube auto-captions are "rolling": each caption line repeats the tail of the
+# previous one, so the same sentence can appear 2-3 times. Sound tags such as
+# [music] add noise as well. Both hurt embeddings, BM25 term statistics and the
+# LLM context, so they are removed in memory before chunking (the transcript
+# file on disk is left untouched).
+_LINE_TIMESTAMP_PATTERN = re.compile(
+    r"^\s*\[((?:\d{1,3}:)?[0-5]?\d:[0-5]\d)\]\s*(.*)$"
+)
+_NOISE_TAG_PATTERN = re.compile(
+    r"\[\s*(?:music|applause|laughter|laughs|cheering|silence|noise|inaudible|"
+    r"crosstalk|background\s+noise)\s*\]|[\u266a\u266b]+",
+    re.IGNORECASE,
+)
+_FILLER_PATTERN = re.compile(r"\b(?:um+|uh+|uhm+|hmm+)\b,?\s*", re.IGNORECASE)
+_MIN_OVERLAP_WORDS = 3     # shorter overlaps are treated as coincidence
+_MAX_OVERLAP_WORDS = 40
+_TAIL_WORDS_KEPT = 200
+
+
+def _timestamp_to_seconds(stamp: str) -> int:
+    parts = [int(part) for part in stamp.split(":")]
+    seconds = 0
+    for part in parts:
+        seconds = seconds * 60 + part
+    return seconds
+
+
+def _strip_noise(text: str) -> str:
+    text = _NOISE_TAG_PATTERN.sub(" ", text)
+    text = _FILLER_PATTERN.sub(" ", text)
+    text = re.sub(r"\s+([,.;!?])", r"\1", text)
+    text = re.sub(r"([,.;!?])\1+", r"\1", text)
+    return re.sub(r"[ \t]+", " ", text).strip()
+
+
+def _caption_overlap(tail: list[str], words: list[str]) -> int:
+    """Length of the longest suffix of ``tail`` that is also a prefix of ``words``."""
+    limit = min(len(tail), len(words), _MAX_OVERLAP_WORDS)
+    for size in range(limit, _MIN_OVERLAP_WORDS - 1, -1):
+        if tail[-size:] == words[:size]:
+            return size
+    return 0
+
+
+def clean_transcript(text: str, tag_interval_seconds: int = 20) -> str:
+    """Remove rolling-caption repeats, sound tags and filler words.
+
+    Timestamped transcripts (``[m:ss] text`` per line) are re-flowed into
+    paragraphs that start with a timestamp at most every ``tag_interval_seconds``
+    so chunks keep a usable start time without a tag every few words. Text
+    without timestamps only has noise tags and fillers removed.
+    """
+    text = (text or "").replace("\r\n", "\n").replace("\r", "\n")
+    lines = [line for line in text.split("\n") if line.strip()]
+    if not lines:
+        return ""
+
+    timestamped = sum(1 for line in lines if _LINE_TIMESTAMP_PATTERN.match(line))
+    if timestamped / len(lines) < 0.5:
+        cleaned = (_strip_noise(line) for line in lines)
+        return "\n".join(line for line in cleaned if line)
+
+    paragraphs: list[str] = []
+    current_stamp: str | None = None
+    current_words: list[str] = []
+    tail: list[str] = []
+    last_tag_seconds: int | None = None
+    last_stamp: str | None = None
+
+    def flush() -> None:
+        if current_words:
+            prefix = f"[{current_stamp}] " if current_stamp else ""
+            paragraphs.append(prefix + " ".join(current_words))
+            current_words.clear()
+
+    for line in lines:
+        match = _LINE_TIMESTAMP_PATTERN.match(line)
+        stamp, body = (match.group(1), match.group(2)) if match else (last_stamp, line)
+        if stamp:
+            last_stamp = stamp
+        words = _strip_noise(body).split()
+        if not words:
+            continue
+
+        new_words = words[_caption_overlap(tail, words):]
+        if not new_words:
+            continue  # the whole line was a rolling-caption repeat
+
+        seconds = _timestamp_to_seconds(stamp) if stamp else None
+        needs_tag = seconds is not None and (
+            last_tag_seconds is None
+            or seconds < last_tag_seconds
+            or seconds - last_tag_seconds >= tag_interval_seconds
+        )
+        if needs_tag:
+            flush()
+            current_stamp = stamp
+            last_tag_seconds = seconds
+        current_words.extend(new_words)
+        tail.extend(new_words)
+        if len(tail) > _TAIL_WORDS_KEPT * 2:
+            del tail[:-_TAIL_WORDS_KEPT]
+
+    flush()
+    return "\n".join(paragraphs)
+
+
+def _int_env(name: str, default: int, minimum: int, maximum: int) -> int:
+    try:
+        value = int(os.getenv(name, str(default)))
+    except (TypeError, ValueError):
+        value = default
+    return max(minimum, min(value, maximum))
+
+
+def _enforce_chunk_limits(chunks: list[str]) -> list[tuple[str, str | None]]:
+    """Split oversized semantic chunks and merge tiny ones.
+
+    SemanticChunker has no size limit, so a chunk can be far larger than what
+    the chat prompt can hold (later truncated) or what the reranker can read.
+    Returns ``(text, parent_start_time)`` pairs.
+    """
+    max_chars = _int_env("SEMANTIC_CHUNK_MAX_CHARS", 1_200, 400, 4_000)
+    min_chars = _int_env("SEMANTIC_CHUNK_MIN_CHARS", 200, 0, max_chars // 2)
+    splitter = RecursiveCharacterTextSplitter(
+        chunk_size=max_chars,
+        chunk_overlap=min(100, max_chars // 10),
+        separators=["\n\n", "\n", ". ", "? ", "! ", " "],
+    )
+
+    pieces: list[tuple[str, str | None]] = []
+    for chunk in chunks:
+        parent_start = _extract_start_time(chunk)
+        parts = splitter.split_text(chunk) if len(chunk) > max_chars else [chunk]
+        pieces.extend((part.strip(), parent_start) for part in parts if part.strip())
+
+    merged: list[tuple[str, str | None]] = []
+    for text, start in pieces:
+        if merged and len(text) < min_chars and len(merged[-1][0]) + len(text) + 1 <= max_chars:
+            merged[-1] = (merged[-1][0] + "\n" + text, merged[-1][1])
+        else:
+            merged.append((text, start))
+    return merged
+
 
 def load_transcript(transcript_path: str) -> str:
     if not os.path.exists(transcript_path):
@@ -22,6 +167,13 @@ def load_transcript(transcript_path: str) -> str:
     with open(transcript_path, "r", encoding="utf-8") as f:
         text = f.read().strip()
 
+    raw_length = len(text)
+    if os.getenv("CLEAN_TRANSCRIPTS", "1").strip().lower() not in {"0", "false", "no", "off"}:
+        text = clean_transcript(text).strip()
+        print(
+            f"🧹 Cleaned transcript: {raw_length} → {len(text)} characters",
+            flush=True,
+        )
     print(f"📄 Loaded transcript: {len(text)} characters", flush=True)
     return text
 
@@ -115,11 +267,12 @@ def chunk_semantic(text: str, source: str = "unknown") -> list[Document]:
 
     chunks = splitter.split_text(text)
     chunks = [c.strip() for c in chunks if c.strip()]
+    limited = _enforce_chunk_limits(chunks)
 
     docs = []
-    for index, chunk in enumerate(chunks):
+    for index, (chunk, parent_start) in enumerate(limited):
         metadata = _base_metadata(source, index, "semantic")
-        start_time = _extract_start_time(chunk)
+        start_time = _extract_start_time(chunk) or parent_start
         if start_time:
             metadata["start_time_str"] = start_time
         docs.append(Document(page_content=chunk, metadata=metadata))

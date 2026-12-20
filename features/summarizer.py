@@ -11,7 +11,9 @@ from core.llm import (
     estimate_input_tokens,
     get_task_llm,
     get_task_config,
+    get_task_provider,
     invoke_with_retry,
+    is_gemini_ready,
     prompt_fits_token_budget,
     response_text,
 )
@@ -666,6 +668,57 @@ Preserve all distinct source-supported facts, technical terms, formulas, code, e
     return normalize_summary_markdown(current[0])
 
 
+_FULL_LECTURE_COVERAGE = (
+    "\n\nSOURCE COVERAGE: The supplied material is the complete lecture from beginning to end. "
+    "Cover the whole lecture in the order it was taught: give every major topic at least a short "
+    "section, and do not let the opening minutes take more space than later topics. Keep the result "
+    "proportional: a long lecture may need more sections, but it is still a summary, not a rewrite "
+    "of the transcript. Base every statement only on the supplied material."
+)
+
+
+def _env_flag(name: str, default: bool = True) -> bool:
+    value = os.getenv(name)
+    if value is None:
+        return default
+    return value.strip().lower() not in {"0", "false", "no", "off"}
+
+
+def _env_int(name: str, default: int, minimum: int, maximum: int) -> int:
+    try:
+        value = int(os.getenv(name, str(default)))
+    except (TypeError, ValueError):
+        value = default
+    return max(minimum, min(value, maximum))
+
+
+def _gemini_summary_selected() -> bool:
+    try:
+        return get_task_provider("summary") == "gemini" and is_gemini_ready()
+    except Exception:
+        return False
+
+
+def _full_lecture_text(docs: list[Document]) -> str:
+    """The whole lecture in order; a source label appears only where the source changes."""
+    parts: list[str] = []
+    previous_header = None
+    for doc in docs:
+        body = (doc.page_content or "").strip()
+        if not body:
+            continue
+        header = _source_header(doc)
+        parts.append(body if header == previous_header else f"{header}\n{body}")
+        previous_header = header
+    return "\n\n".join(parts)
+
+
+def _summary_output_tokens(source_chars: int) -> int:
+    """Longer lectures get a longer summary, up to SUMMARY_MAX_OUTPUT_TOKENS."""
+    cap = _env_int("SUMMARY_MAX_OUTPUT_TOKENS", 4_500, 1_500, 8_000)
+    return max(1_500, min(cap, 1_800 + source_chars // 90))
+
+
 def summarize(
     docs: list[Document],
     max_chunks: int = SUMMARY_TOP_K,
@@ -684,6 +737,46 @@ def summarize(
         raise ValueError("No documents to summarize")
 
     total_started = time.perf_counter()
+
+    # The shared evidence map is only supplied on the Gemini route. A summary written from
+    # the map is a summary of a compressed top-50-chunk selection, so on that route read
+    # the complete lecture instead (Gemini's context window comfortably holds it).
+    if source_map and _gemini_summary_selected() and _env_flag("SUMMARY_FULL_LECTURE", True):
+        lecture_text = _full_lecture_text(docs)
+        max_full_chars = _env_int("SUMMARY_FULL_MAX_CHARS", 250_000, 20_000, 800_000)
+        if 0 < len(lecture_text) <= max_full_chars:
+            full_instruction = _summary_instruction() + _FULL_LECTURE_COVERAGE
+            full_prompt = (
+                f"{full_instruction}\n\n--- COMPLETE LECTURE CONTENT ---\n"
+                f"{lecture_text}\n\n--- LECTURE SUMMARY ---"
+            )
+            output_tokens = _summary_output_tokens(len(lecture_text))
+            if prompt_fits_token_budget(full_prompt, output_tokens, task="summary"):
+                checkpoint_key = generation_checkpoint_prefix(
+                    "summary", full_instruction,
+                    max_chars=len(lecture_text), output_tokens=output_tokens,
+                    selection_policy=f"summary-full-lecture-v1:{len(docs)}docs",
+                ) + ":1"
+                summary = checkpoint_get(checkpoint_key) if checkpoint_get else None
+                if not summary:
+                    if on_progress:
+                        on_progress("Generating the lecture summary from the complete lecture", 35)
+                    summary = normalize_summary_markdown(
+                        response_text(invoke_with_retry(
+                            get_llm(), full_prompt, max_output_tokens=output_tokens, on_token=on_partial
+                        ))
+                    )
+                    if checkpoint_set and summary:
+                        checkpoint_set(checkpoint_key, summary)
+                if not summary:
+                    raise RuntimeError("The AI returned an empty summary. Please try again.")
+                print(
+                    f"[PERF] Summary: full-lecture generation={time.perf_counter() - total_started:.2f}s, "
+                    f"lecture chars={len(lecture_text)}, output cap={output_tokens}"
+                )
+                return summary
+            print("Full-lecture summary skipped: the request exceeds the Gemini token budget; using the evidence map")
+
     if source_map:
         instruction = _summary_instruction() + (
             "\n\nUse the shared lecture evidence map below as the source of truth. Cover the core concepts "
