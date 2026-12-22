@@ -109,5 +109,82 @@ class TestTranscribeRouting(unittest.TestCase):
                 self.t.transcribe_with_timestamps(self.audio.name)
 
 
+class _RecordingModel:
+    """Fake WhisperModel that records the keyword arguments of every transcribe call."""
+
+    def __init__(self):
+        self.calls = []
+
+    def transcribe(self, audio, **kwargs):
+        self.calls.append(kwargs)
+        segment = types.SimpleNamespace(start=0.0, end=1.0, text=" hello ")
+        return iter([segment]), types.SimpleNamespace(language="en")
+
+
+class TestWhisperOptions(unittest.TestCase):
+    def _import_transcriber(self, env=None, model_factory=None):
+        fake_fw = types.ModuleType("faster_whisper")
+        fake_fw.WhisperModel = model_factory or (lambda *a, **k: _RecordingModel())
+        patcher = mock.patch.dict(sys.modules, {"faster_whisper": fake_fw})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        env_patch = mock.patch.dict(os.environ, env or {})
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+        sys.modules.pop("utils.transcriber", None)
+        self.addCleanup(lambda: sys.modules.pop("utils.transcriber", None))
+        import utils.transcriber as t
+        return t
+
+    def test_loop_prevention_is_on_by_default(self):
+        t = self._import_transcriber({"WHISPER_CONDITION_ON_PREVIOUS_TEXT": "", "WHISPER_REPETITION_PENALTY": "", "WHISPER_NO_REPEAT_NGRAM_SIZE": ""})
+        audio = np.ones(16000, dtype=np.float32)
+        segments = t.transcribe_english_segments("unused.wav", audio=audio, language="hi", task="translate")
+        self.assertEqual(segments, [{"start": 0.0, "end": 1.0, "text": "hello"}])
+        call = t.model.calls[0]
+        self.assertIs(call["condition_on_previous_text"], False)
+        self.assertNotIn("repetition_penalty", call)
+        self.assertNotIn("no_repeat_ngram_size", call)
+        self.assertEqual((call["language"], call["task"], call["vad_filter"]), ("hi", "translate", True))
+
+    def test_options_can_be_changed_from_the_environment(self):
+        t = self._import_transcriber({
+            "WHISPER_CONDITION_ON_PREVIOUS_TEXT": "1",
+            "WHISPER_REPETITION_PENALTY": "1.1",
+            "WHISPER_NO_REPEAT_NGRAM_SIZE": "4",
+        })
+        options = t._whisper_options(t.model.transcribe)
+        self.assertEqual(options, {"condition_on_previous_text": True, "repetition_penalty": 1.1, "no_repeat_ngram_size": 4})
+
+    def test_invalid_values_are_ignored_and_unsupported_options_are_dropped(self):
+        t = self._import_transcriber({"WHISPER_REPETITION_PENALTY": "fast", "WHISPER_NO_REPEAT_NGRAM_SIZE": "3"})
+
+        def older_version(audio, language=None, no_repeat_ngram_size=0):
+            pass
+
+        self.assertEqual(t._whisper_options(older_version), {"no_repeat_ngram_size": 3})
+        self.assertEqual(t._whisper_options(lambda audio: None), {})
+
+    def test_the_vad_retry_also_uses_the_options(self):
+        t = self._import_transcriber()
+        empty_then_speech = [iter([]), iter([types.SimpleNamespace(start=0, end=1, text="x")])]
+        t.model.transcribe = lambda audio, **kwargs: (t.model.calls.append(kwargs) or (empty_then_speech.pop(0), None))
+        t.transcribe_english_segments("unused.wav", audio=np.ones(16000, dtype=np.float32))
+        self.assertEqual([c["vad_filter"] for c in t.model.calls], [True, False])
+        self.assertTrue(all(c["condition_on_previous_text"] is False for c in t.model.calls))
+
+    def test_model_size_device_and_precision_come_from_the_environment(self):
+        created = []
+        factory = lambda *a, **k: created.append((a, k)) or _RecordingModel()
+        self._import_transcriber({"WHISPER_MODEL": "medium", "WHISPER_DEVICE": "cuda", "WHISPER_COMPUTE_TYPE": "float16"}, factory)
+        self.assertEqual(created, [(("medium",), {"device": "cuda", "compute_type": "float16"})])
+
+    def test_defaults_are_unchanged_when_nothing_is_set(self):
+        created = []
+        factory = lambda *a, **k: created.append((a, k)) or _RecordingModel()
+        self._import_transcriber({"WHISPER_MODEL": "", "WHISPER_DEVICE": "", "WHISPER_COMPUTE_TYPE": ""}, factory)
+        self.assertEqual(created, [(("small",), {"device": "cpu", "compute_type": "int8"})])
+
+
 if __name__ == "__main__":
     unittest.main()

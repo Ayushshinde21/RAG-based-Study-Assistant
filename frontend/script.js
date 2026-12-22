@@ -11,7 +11,7 @@ const store = {
   remove(key) { try { localStorage.removeItem(key); } catch {} }
 };
 const SETTINGS_DEFAULTS = {
-  themeMode: "system",
+  themeMode: "dark",
   textSize: "standard",
   reduceMotion: false,
   responseLanguage: "auto",
@@ -39,7 +39,7 @@ function readSettings() {
   const result = { ...SETTINGS_DEFAULTS, ...saved };
   if (!SETTING_OPTIONS.themeMode.includes(saved.themeMode)) {
     const oldTheme = store.get("theme");
-    result.themeMode = ["dark", "light"].includes(oldTheme) ? oldTheme : "system";
+    result.themeMode = ["dark", "light"].includes(oldTheme) ? oldTheme : "dark";
   }
   for (const key of Object.keys(SETTING_OPTIONS)) {
     if (!SETTING_OPTIONS[key].includes(result[key])) result[key] = SETTINGS_DEFAULTS[key];
@@ -2372,7 +2372,41 @@ function saveChat(id, sessionId) {
 const plainText = (md) => String(md || "").replace(/```[\s\S]*?```/g, " code block ").replace(/[`*_#>|]/g, "").replace(/\s+/g, " ").trim();
 
 const THINKING_HTML = '<div class="thinking-state"><span></span><span></span><span></span><em>Finding an answer in your lecture…</em></div>';
-const messageContentHtml = (m) => m.text ? renderRichText(m.text) : (m.status === "streaming" ? THINKING_HTML : "");
+// ---- Citation chips ----
+// The assistant cites lecture passages as [1], [2]. Turn each marker that matches a real source
+// into a button that opens and highlights that passage. Code, links and words such as arr[1]
+// are left alone, and a marker with no matching source stays plain text.
+function linkCitations(html, sourceCount) {
+  if (!sourceCount) return html;
+  let skip = 0;
+  return html.replace(/<[^>]*>|[^<]+/g, (token) => {
+    if (token.startsWith("<")) {
+      const tag = /^<(\/?)(pre|code|a|button)\b/i.exec(token);
+      if (tag) skip = Math.max(0, skip + (tag[1] ? -1 : 1));
+      return token;
+    }
+    if (skip) return token;
+    return token.replace(/\[(\d{1,2})\]/g, (match, digits, offset, text) => {
+      const number = Number(digits);
+      if (number < 1 || number > sourceCount || /\w/.test(text[offset - 1] || "")) return match;
+      return `<button type="button" class="cite-chip" data-cite="${number - 1}" title="Show passage ${number}" aria-label="Show source passage ${number}">${number}</button>`;
+    });
+  });
+}
+
+(() => {
+  if (document.getElementById("cite-chip-style")) return;
+  const style = document.createElement("style");
+  style.id = "cite-chip-style";
+  style.textContent = ".cite-chip{display:inline-flex;align-items:center;justify-content:center;min-width:1.5em;height:1.5em;padding:0 .35em;margin:0 .12em;border:1px solid var(--primary,#176b63);border-radius:999px;background:var(--primary-soft,#e7f2f0);color:var(--primary-dark,#10564f);font-family:inherit;font-size:.74em;font-weight:700;line-height:1;vertical-align:.1em;cursor:pointer}"
+    + ".cite-chip:hover{background:var(--primary,#176b63);color:#fff}"
+    + ".source-item.is-cited{outline:2px solid var(--primary,#176b63);outline-offset:3px;border-radius:12px}";
+  document.head.appendChild(style);
+})();
+
+const messageContentHtml = (m) => m.text
+  ? linkCitations(renderRichText(m.text), appSettings.showSources ? (m.sources?.length || 0) : 0)
+  : (m.status === "streaming" ? THINKING_HTML : "");
 const messageSourcesHtml = (m) => appSettings.showSources && m.sources?.length ? `
   <details class="source-panel">
     <summary><span class="source-summary-icon">${ico("book-open")}</span><span><strong>Sources from your lecture</strong><small>${m.sources.length} supporting passage${m.sources.length === 1 ? "" : "s"}</small></span><span class="source-chevron">${ico("chevron-down")}</span></summary>
@@ -2612,6 +2646,18 @@ function tabChat(el) {
 
   // One delegated handler for everything clickable inside the log.
   box.addEventListener("click", (event) => {
+    const cite = event.target.closest("[data-cite]");
+    if (cite) {
+      const panel = cite.closest("article[data-i]")?.querySelector("details.source-panel");
+      const item = panel?.querySelectorAll(".source-item")[Number(cite.dataset.cite)];
+      if (panel && item) {
+        panel.open = true;
+        item.scrollIntoView({ behavior: appSettings.reduceMotion ? "auto" : "smooth", block: "nearest" });
+        item.classList.add("is-cited");
+        setTimeout(() => item.classList.remove("is-cited"), 1800);
+      }
+      return;
+    }
     const sourceCopy = event.target.closest("[data-copy-source]");
     if (sourceCopy) {
       const article = sourceCopy.closest("article[data-i]");

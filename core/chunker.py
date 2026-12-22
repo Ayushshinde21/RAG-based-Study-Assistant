@@ -59,6 +59,67 @@ def _caption_overlap(tail: list[str], words: list[str]) -> int:
     return 0
 
 
+_WORD_PATTERN = re.compile(r"[\w\u0900-\u097f]+")
+
+
+def _words(text: str) -> list[str]:
+    return _WORD_PATTERN.findall((text or "").lower())
+
+
+_PARAGRAPH_STAMP = re.compile(r"^(\[(?:\d{1,3}:)?[0-5]?\d:[0-5]\d\])\s*(.*)$", re.DOTALL)
+_SENTENCE_SPLIT = re.compile(r"(?<=[.!?\u0964])\s+")
+_MIN_LOOP_REPEATS = 3
+_MAX_LOOP_CYCLE = 3
+
+
+def _collapse_repeated_sentences(paragraphs: list[str]) -> list[str]:
+    """Keep one copy of a sentence (or 2-3 sentence cycle) that repeats 3+ times in a row.
+
+    Whisper sometimes gets stuck and emits the same sentence dozens of times. That text
+    carries no information but is embedded, retrieved and summarised like real content.
+    Two repeats are left alone, since emphasis ("Yes. Yes.") is normal speech.
+    """
+    items: list[tuple[int, str]] = []
+    stamps: list[str] = []
+    for index, paragraph in enumerate(paragraphs):
+        match = _PARAGRAPH_STAMP.match(paragraph)
+        stamp, body = (match.group(1), match.group(2)) if match else ("", paragraph)
+        stamps.append(stamp)
+        items.extend((index, sentence.strip()) for sentence in _SENTENCE_SPLIT.split(body.strip()) if sentence.strip())
+
+    keys = [" ".join(_words(sentence)) for _, sentence in items]
+    keep = [True] * len(items)
+    i = 0
+    while i < len(items):
+        for cycle_length in range(1, _MAX_LOOP_CYCLE + 1):
+            cycle = keys[i:i + cycle_length]
+            if len(cycle) < cycle_length or not all(cycle):
+                continue
+            repeats = 1
+            while keys[i + repeats * cycle_length:i + (repeats + 1) * cycle_length] == cycle:
+                repeats += 1
+            if repeats >= _MIN_LOOP_REPEATS:
+                for position in range(i + cycle_length, i + repeats * cycle_length):
+                    keep[position] = False
+                i += repeats * cycle_length
+                break
+        else:
+            i += 1
+
+    if all(keep):
+        return paragraphs
+    kept: dict[int, list[str]] = {}
+    for (index, sentence), wanted in zip(items, keep):
+        if wanted:
+            kept.setdefault(index, []).append(sentence)
+    rebuilt = []
+    for index, stamp in enumerate(stamps):
+        sentences = kept.get(index)
+        if sentences:
+            rebuilt.append((f"{stamp} " if stamp else "") + " ".join(sentences))
+    return rebuilt
+
+
 def clean_transcript(text: str, tag_interval_seconds: int = 20) -> str:
     """Remove rolling-caption repeats, sound tags and filler words.
 
@@ -74,8 +135,8 @@ def clean_transcript(text: str, tag_interval_seconds: int = 20) -> str:
 
     timestamped = sum(1 for line in lines if _LINE_TIMESTAMP_PATTERN.match(line))
     if timestamped / len(lines) < 0.5:
-        cleaned = (_strip_noise(line) for line in lines)
-        return "\n".join(line for line in cleaned if line)
+        cleaned = [line for line in (_strip_noise(line) for line in lines) if line]
+        return "\n".join(_collapse_repeated_sentences(cleaned))
 
     paragraphs: list[str] = []
     current_stamp: str | None = None
@@ -119,7 +180,7 @@ def clean_transcript(text: str, tag_interval_seconds: int = 20) -> str:
             del tail[:-_TAIL_WORDS_KEPT]
 
     flush()
-    return "\n".join(paragraphs)
+    return "\n".join(_collapse_repeated_sentences(paragraphs))
 
 
 def _int_env(name: str, default: int, minimum: int, maximum: int) -> int:

@@ -160,9 +160,28 @@ def parse_caption_file(caption_path: str) -> list[dict]:
     return segments
 
 
+def _captions_mode() -> str:
+    """YOUTUBE_CAPTIONS: auto (default), manual (human-written captions only) or off."""
+    mode = os.getenv("YOUTUBE_CAPTIONS", "auto").strip().lower()
+    return mode if mode in {"auto", "manual", "off"} else "auto"
+
+
 def download_youtube_captions(url: str) -> tuple[list[dict], str] | None:
-    """Try English human/auto captions first; return None so callers can fall back to audio."""
+    """Try English captions first; return None so callers can fall back to audio.
+
+    YOUTUBE_CAPTIONS controls which captions are trusted:
+      auto    human-written or YouTube auto-generated English captions (default)
+      manual  only human-written English captions; otherwise the audio is transcribed
+      off     never use captions; always transcribe the audio
+    Auto-generated captions can be badly garbled for lectures spoken in Hindi or
+    Hinglish, where manual or off sends the audio through Whisper instead.
+    """
     import glob
+
+    mode = _captions_mode()
+    if mode == "off":
+        print("ℹ️ YouTube captions are disabled (YOUTUBE_CAPTIONS=off); using audio transcription.")
+        return None
 
     cookie_file = _get_cookie_file()
     proxy = _get_proxy()
@@ -172,7 +191,7 @@ def download_youtube_captions(url: str) -> tuple[list[dict], str] | None:
             options = {
                 "skip_download": True,
                 "writesubtitles": True,
-                "writeautomaticsub": True,
+                "writeautomaticsub": mode == "auto",
                 "subtitleslangs": ["en", "en-US", "en-GB", "en-orig"],
                 "subtitlesformat": "vtt/best",
                 "outtmpl": output_template,
@@ -194,9 +213,24 @@ def download_youtube_captions(url: str) -> tuple[list[dict], str] | None:
             try:
                 with yt_dlp.YoutubeDL(options) as ydl:
                     info = ydl.extract_info(url, download=True)
+                if mode == "auto":
+                    # "-orig" marks the auto-caption track in the language actually spoken. If that
+                    # is not English, the English captions are a machine translation of it.
+                    originals = [
+                        language for language in ((info or {}).get("automatic_captions") or {})
+                        if str(language).endswith("-orig")
+                    ]
+                    if originals and not any(str(language).startswith("en") for language in originals):
+                        print(
+                            f"⚠️ The English captions are machine-translated from {str(originals[0])[:-5]} speech "
+                            "and may be inaccurate. Set YOUTUBE_CAPTIONS=manual to transcribe the audio instead."
+                        )
                 caption_paths = glob.glob(os.path.join(temp_dir, "*.vtt")) + glob.glob(os.path.join(temp_dir, "*.srt"))
                 if not caption_paths:
-                    print("ℹ️ This video has no downloadable English captions.")
+                    if mode == "manual":
+                        print("ℹ️ This video has no human-written English captions (YOUTUBE_CAPTIONS=manual).")
+                    else:
+                        print("ℹ️ This video has no downloadable English captions.")
                     return None
 
                 def language_priority(path: str) -> tuple[int, str]:

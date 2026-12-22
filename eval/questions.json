@@ -1,0 +1,330 @@
+{
+  "version": 1,
+  "description": "Retrieval evaluation set drafted from the three sample transcripts. A retrieved chunk counts as a hit if it contains any evidence phrase (case, punctuation and timestamps ignored). Questions with out_of_scope=true have no answer in the lecture and are used to calibrate CHAT_LOW_CONFIDENCE_SCORE.",
+  "lectures": {
+    "winning_in_tech": "transcripts/The_Art_Of_Winning_In_Tech.txt",
+    "comeback_year": "transcripts/MAKE_2027_YOUR_COMEBACK_YEAR_Raj_shamani.txt",
+    "transformers": "transcripts/Deep_Learning_Complete_Course_Part_4_Transformers_Attention_Mechanism_Completely_Explained.txt"
+  },
+  "questions": [
+    {
+      "id": "wit-01",
+      "lecture": "winning_in_tech",
+      "question": "What two types of people does the speaker contrast when talking about the AI wave?",
+      "evidence": [
+        "picture two types of people",
+        "the first person is the spectator",
+        "you have the surfer"
+      ],
+      "kind": "definition"
+    },
+    {
+      "id": "wit-02",
+      "lecture": "winning_in_tech",
+      "question": "Why does the speaker say nobody calls you a fake programmer?",
+      "evidence": [
+        "nobody calls you a fake programmer for using frameworks or libraries"
+      ],
+      "kind": "fact"
+    },
+    {
+      "id": "wit-03",
+      "lecture": "winning_in_tech",
+      "question": "According to the talk, what is the new bottleneck in software engineering?",
+      "evidence": [
+        "bottleneck is no longer can you write the code"
+      ],
+      "kind": "fact"
+    },
+    {
+      "id": "wit-04",
+      "lecture": "winning_in_tech",
+      "question": "Why does the speaker say you need a visible portfolio instead of a perfect one?",
+      "evidence": [
+        "you don't need a perfect portfolio, you just need a visible one",
+        "the people getting opportunities right now"
+      ],
+      "kind": "explanation"
+    },
+    {
+      "id": "wit-05",
+      "lecture": "winning_in_tech",
+      "question": "What does the speaker mean by over-filtering what you are allowed to build?",
+      "evidence": [
+        "stop over-filtering what you're allowed to build"
+      ],
+      "kind": "explanation"
+    },
+    {
+      "id": "wit-06",
+      "lecture": "winning_in_tech",
+      "question": "Which companies are named as shaping the AI wave?",
+      "evidence": [
+        "openai or anthropic"
+      ],
+      "kind": "fact"
+    },
+    {
+      "id": "wit-07",
+      "lecture": "winning_in_tech",
+      "question": "How do surfers use AI according to the speaker?",
+      "evidence": [
+        "they use ai to learn fundamentals faster, to experiment faster"
+      ],
+      "kind": "fact"
+    },
+    {
+      "id": "wit-08",
+      "lecture": "winning_in_tech",
+      "question": "What example does the speaker give of using AI when building a game engine?",
+      "evidence": [
+        "building a game engine and using ai to help explain some brutal graphics concept"
+      ],
+      "kind": "fact"
+    },
+    {
+      "id": "wit-09",
+      "lecture": "winning_in_tech",
+      "question": "What discount do viewers get on Brilliant?",
+      "evidence": [
+        "save 20% off an annual subscription"
+      ],
+      "kind": "fact"
+    },
+    {
+      "id": "wit-10",
+      "lecture": "winning_in_tech",
+      "question": "Who built the Brilliant curriculum?",
+      "evidence": [
+        "built by people from mit, harvard and stanford"
+      ],
+      "kind": "fact"
+    },
+    {
+      "id": "wit-oos-1",
+      "lecture": "winning_in_tech",
+      "question": "Which programming language does the speaker recommend learning first?",
+      "out_of_scope": true,
+      "kind": "out_of_scope"
+    },
+    {
+      "id": "wit-oos-2",
+      "lecture": "winning_in_tech",
+      "question": "What does the speaker say about quantum computing?",
+      "out_of_scope": true,
+      "kind": "out_of_scope"
+    },
+    {
+      "id": "cy-01",
+      "lecture": "comeback_year",
+      "question": "What are the four parts the video is divided into?",
+      "evidence": [
+        "wisdom, health, influence and relationships"
+      ],
+      "kind": "fact"
+    },
+    {
+      "id": "cy-02",
+      "lecture": "comeback_year",
+      "question": "Instead of trying to be interesting, what does the speaker advise?",
+      "evidence": [
+        "instead of being interesting, be interested"
+      ],
+      "kind": "explanation"
+    },
+    {
+      "id": "cy-03",
+      "lecture": "comeback_year",
+      "question": "What kind of compliments should you give instead of compliments on looks?",
+      "evidence": [
+        "complimenting beyond physical attributes",
+        "complimenting on your character, on your intelligence"
+      ],
+      "kind": "explanation"
+    },
+    {
+      "id": "cy-04",
+      "lecture": "comeback_year",
+      "question": "How should you phrase a request to get someone to do something quickly?",
+      "evidence": [
+        "start that sentence with please",
+        "instead of asking a question, could you do this for me"
+      ],
+      "kind": "process"
+    },
+    {
+      "id": "cy-05",
+      "lecture": "comeback_year",
+      "question": "What phrase can you use to deepen a relationship when someone shares something with you?",
+      "evidence": [
+        "i really appreciate that you shared this with me"
+      ],
+      "kind": "fact"
+    },
+    {
+      "id": "cy-06",
+      "lecture": "comeback_year",
+      "question": "What does the speaker mean by killing someone with kindness in an argument?",
+      "evidence": [
+        "take a second pause and validate its feeling and then compliment it"
+      ],
+      "kind": "process"
+    },
+    {
+      "id": "cy-07",
+      "lecture": "comeback_year",
+      "question": "What advice is given about the timing of an interview or important meeting?",
+      "evidence": [
+        "try to be among the first candidates or the last candidates"
+      ],
+      "kind": "explanation"
+    },
+    {
+      "id": "cy-08",
+      "lecture": "comeback_year",
+      "question": "What mode should you move to instead of command and control mode?",
+      "evidence": [
+        "question and support mode"
+      ],
+      "kind": "fact"
+    },
+    {
+      "id": "cy-09",
+      "lecture": "comeback_year",
+      "question": "Why does the speaker recommend meaningless conversations with friends?",
+      "evidence": [
+        "do more meaningless conversations",
+        "random and meaningless conversation"
+      ],
+      "kind": "explanation"
+    },
+    {
+      "id": "cy-10",
+      "lecture": "comeback_year",
+      "question": "What share of people remember how their day started or ended?",
+      "evidence": [
+        "more than 90% of people remember how their day started or ended"
+      ],
+      "kind": "fact"
+    },
+    {
+      "id": "cy-oos-1",
+      "lecture": "comeback_year",
+      "question": "What does the speaker say about Python programming?",
+      "out_of_scope": true,
+      "kind": "out_of_scope"
+    },
+    {
+      "id": "cy-oos-2",
+      "lecture": "comeback_year",
+      "question": "Who won the 2022 FIFA World Cup?",
+      "out_of_scope": true,
+      "kind": "out_of_scope"
+    },
+    {
+      "id": "tf-01",
+      "lecture": "transformers",
+      "question": "Why is an RNN a limitation for processing words in parallel?",
+      "evidence": [
+        "rnn is a sequential model"
+      ],
+      "kind": "explanation"
+    },
+    {
+      "id": "tf-02",
+      "lecture": "transformers",
+      "question": "What problem occurs in RNNs with very long sentences?",
+      "evidence": [
+        "vanishing gradient problem"
+      ],
+      "kind": "fact"
+    },
+    {
+      "id": "tf-03",
+      "lecture": "transformers",
+      "question": "What is positional encoding?",
+      "evidence": [
+        "you know what is positional encoding"
+      ],
+      "kind": "definition"
+    },
+    {
+      "id": "tf-04",
+      "lecture": "transformers",
+      "question": "How is layer normalization applied in the transformer?",
+      "evidence": [
+        "formula for layer normalization"
+      ],
+      "kind": "process"
+    },
+    {
+      "id": "tf-05",
+      "lecture": "transformers",
+      "question": "What are residual connections used for?",
+      "evidence": [
+        "these are called residuals",
+        "to keep the original information"
+      ],
+      "kind": "explanation"
+    },
+    {
+      "id": "tf-06",
+      "lecture": "transformers",
+      "question": "What does each token produce in self-attention for the keys?",
+      "evidence": [
+        "every token produces a key vector"
+      ],
+      "kind": "fact"
+    },
+    {
+      "id": "tf-07",
+      "lecture": "transformers",
+      "question": "How is the raw attention score calculated?",
+      "evidence": [
+        "calculate the raw attention score"
+      ],
+      "kind": "process"
+    },
+    {
+      "id": "tf-08",
+      "lecture": "transformers",
+      "question": "What does a single encoder consist of?",
+      "evidence": [
+        "single encoder with a self-attention and feed forward neural network"
+      ],
+      "kind": "fact"
+    },
+    {
+      "id": "tf-09",
+      "lecture": "transformers",
+      "question": "Besides multi-head self-attention, which other attention type appears in the architecture?",
+      "evidence": [
+        "you also have cross attention"
+      ],
+      "kind": "fact"
+    },
+    {
+      "id": "tf-10",
+      "lecture": "transformers",
+      "question": "What is exposure bias in training?",
+      "evidence": [
+        "exposure bias"
+      ],
+      "kind": "definition"
+    },
+    {
+      "id": "tf-oos-1",
+      "lecture": "transformers",
+      "question": "What is the capital of France?",
+      "out_of_scope": true,
+      "kind": "out_of_scope"
+    },
+    {
+      "id": "tf-oos-2",
+      "lecture": "transformers",
+      "question": "How do I bake sourdough bread?",
+      "out_of_scope": true,
+      "kind": "out_of_scope"
+    }
+  ]
+}

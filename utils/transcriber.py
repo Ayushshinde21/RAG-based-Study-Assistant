@@ -1,11 +1,19 @@
 import os
 import math
+import inspect
 import tempfile
 import subprocess
 import numpy as np
 from faster_whisper import WhisperModel
 
-model = WhisperModel("small", device="cpu", compute_type="int8")
+# Model size, device and precision can be changed from .env without editing code.
+# "small" on CPU with int8 stays the default; "medium" translates Hindi noticeably
+# better but is several times slower on CPU.
+model = WhisperModel(
+    os.getenv("WHISPER_MODEL", "").strip() or "small",
+    device=os.getenv("WHISPER_DEVICE", "").strip() or "cpu",
+    compute_type=os.getenv("WHISPER_COMPUTE_TYPE", "").strip() or "int8",
+)
 
 # BatchedInferencePipeline (faster-whisper >= 1.1) batches audio segments and
 # skips silence via VAD instead of decoding the whole file frame-by-frame —
@@ -16,6 +24,38 @@ try:
     batched_model = BatchedInferencePipeline(model=model)
 except ImportError:
     batched_model = None
+
+
+def _whisper_options(transcribe_fn) -> dict:
+    """Decoding options that reduce Whisper's repetition-loop hallucinations.
+
+    By default each stretch of audio is decoded without conditioning on the text before
+    it (condition_on_previous_text=False). Conditioning is the usual way a model gets
+    stuck repeating one sentence for minutes. Optional extra controls stay off unless set:
+      WHISPER_CONDITION_ON_PREVIOUS_TEXT=1  restore faster-whisper's default behaviour
+      WHISPER_REPETITION_PENALTY=1.1        penalise repeated tokens
+      WHISPER_NO_REPEAT_NGRAM_SIZE=4        forbid repeating any n-gram within a segment
+    Options the installed faster-whisper version does not accept are dropped.
+    """
+    flag = os.getenv("WHISPER_CONDITION_ON_PREVIOUS_TEXT", "0").strip().lower()
+    options = {"condition_on_previous_text": flag in {"1", "true", "yes", "on"}}
+    for env_name, key, cast in (
+        ("WHISPER_REPETITION_PENALTY", "repetition_penalty", float),
+        ("WHISPER_NO_REPEAT_NGRAM_SIZE", "no_repeat_ngram_size", int),
+    ):
+        raw = os.getenv(env_name, "").strip()
+        if raw:
+            try:
+                options[key] = cast(raw)
+            except ValueError:
+                print(f"Ignoring invalid {env_name}={raw!r}")
+    try:
+        parameters = inspect.signature(transcribe_fn).parameters
+    except (TypeError, ValueError):
+        return {}
+    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in parameters.values()):
+        return options
+    return {key: value for key, value in options.items() if key in parameters}
 
 
 def load_audio(audio_path: str, sr: int = 16000) -> np.ndarray:
@@ -84,11 +124,15 @@ def transcribe_english_segments(
     if batched_model is not None:
         print(f"📝 Processing audio with Whisper (language={language}, task={task}, batched + VAD)...")
         segments, _ = batched_model.transcribe(
-            audio, language=language, task=task, vad_filter=True, batch_size=16
+            audio, language=language, task=task, vad_filter=True, batch_size=16,
+            **_whisper_options(batched_model.transcribe),
         )
     else:
         print(f"📝 Processing audio with Whisper (language={language}, task={task})...")
-        segments, _ = model.transcribe(audio, language=language, task=task, vad_filter=True)
+        segments, _ = model.transcribe(
+            audio, language=language, task=task, vad_filter=True,
+            **_whisper_options(model.transcribe),
+        )
 
     def _collect(segs):
         return [
@@ -101,7 +145,10 @@ def transcribe_english_segments(
         # The silence filter (VAD) can wrongly discard everything on quiet or
         # music-heavy audio. Retry once with it off before giving up.
         print("⚠️ No speech found with VAD on. Retrying without VAD...")
-        segments, _ = model.transcribe(audio, language=language, task=task, vad_filter=False)
+        segments, _ = model.transcribe(
+            audio, language=language, task=task, vad_filter=False,
+            **_whisper_options(model.transcribe),
+        )
         result = _collect(segments)
     total_chars = sum(len(s["text"]) for s in result)
     print(f"✅ Transcription done! ({total_chars} characters, {len(result)} segments)")
