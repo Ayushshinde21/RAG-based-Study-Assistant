@@ -95,13 +95,13 @@ class TestDetailedNotesPerformance(unittest.TestCase):
         # Sections get a much larger output allowance than the old 700-token cap.
         for _, kwargs in _sections(calls):
             self.assertGreater(kwargs["max_output_tokens"], 700)
-            self.assertLessEqual(kwargs["max_output_tokens"], 2_200)
+            self.assertLessEqual(kwargs["max_output_tokens"], 1_200)
 
     def test_gemini_reads_the_complete_lecture_not_a_top_chunk_selection(self):
         docs = [Document(page_content=f"UNIQUE_MARKER_{index:03d} " + "lecture sentence about a concept. " * 90,
                          metadata={"source_type": "lecture_transcript"}) for index in range(40)]
         calls = []
-        with mock.patch.dict(os.environ, {"DETAILED_NOTES_SEGMENT_CHARS": "24000"}), \
+        with mock.patch.dict(os.environ, {"DETAILED_NOTES_FULL_LECTURE": "1", "DETAILED_NOTES_SEGMENT_CHARS": "24000"}), \
              mock.patch.object(detailed_notes, "_gemini_selected", return_value=True), \
              mock.patch.object(detailed_notes, "prompt_fits_token_budget", return_value=True), \
              mock.patch.object(detailed_notes, "select_detailed_notes_chunks", side_effect=AssertionError("must not select")), \
@@ -121,6 +121,33 @@ class TestDetailedNotesPerformance(unittest.TestCase):
         self.assertEqual(len(_wrap_ups(calls)), 1)
         self.assertTrue(result.startswith("# Lecture Title"))
 
+    def test_groq_section_size_can_be_raised_from_the_environment(self):
+        with mock.patch.dict(os.environ, {"DETAILED_NOTES_SECTION_MAX_TOKENS": "2200"}), \
+             mock.patch.object(detailed_notes, "get_task_token_budget", return_value=6000), \
+             mock.patch.object(detailed_notes, "estimate_input_tokens", return_value=2000):
+            self.assertEqual(detailed_notes._groq_section_tokens("prompt"), 2_200)
+        with mock.patch.dict(os.environ, {"DETAILED_NOTES_SECTION_MAX_TOKENS": "2200"}), \
+             mock.patch.object(detailed_notes, "get_task_token_budget", return_value=6000), \
+             mock.patch.object(detailed_notes, "estimate_input_tokens", return_value=4500):
+            self.assertEqual(detailed_notes._groq_section_tokens("prompt"), 1_250, "never more than the budget leaves")
+        os.environ.pop("DETAILED_NOTES_SECTION_MAX_TOKENS", None)
+        with mock.patch.object(detailed_notes, "get_task_token_budget", return_value=6000), \
+             mock.patch.object(detailed_notes, "estimate_input_tokens", return_value=2000):
+            self.assertEqual(detailed_notes._groq_section_tokens("prompt"), 1_200, "default stays moderate")
+
+    def test_gemini_uses_the_fast_evidence_map_path_by_default(self):
+        docs = [Document(page_content="lecture material")]
+        calls = []
+        with mock.patch.dict(os.environ, {}), \
+             mock.patch.object(detailed_notes, "_gemini_selected", return_value=True), \
+             mock.patch.object(detailed_notes, "get_llm", return_value=object()), \
+             mock.patch.object(detailed_notes, "invoke_with_retry", side_effect=_fake_invoke_factory(calls)):
+            os.environ.pop("DETAILED_NOTES_FULL_LECTURE", None)
+            result = detailed_notes.generate_detailed_notes(docs, source_map="THE_SHARED_MAP")
+        self.assertEqual(result, "# Single call notes")
+        self.assertEqual(len(calls), 1, "one request, not one per part of the lecture")
+        self.assertIn("THE_SHARED_MAP", calls[0][0])
+
     def test_gemini_legacy_map_path_is_kept_when_full_lecture_is_disabled(self):
         docs = [Document(page_content="lecture material")]
         calls = []
@@ -136,7 +163,8 @@ class TestDetailedNotesPerformance(unittest.TestCase):
     def test_gemini_short_lecture_uses_one_call_over_the_complete_text(self):
         docs = [Document(page_content="Short lecture about stacks.", metadata={"source_type": "lecture_transcript"})]
         calls = []
-        with mock.patch.object(detailed_notes, "_gemini_selected", return_value=True), \
+        with mock.patch.dict(os.environ, {"DETAILED_NOTES_FULL_LECTURE": "1"}), \
+             mock.patch.object(detailed_notes, "_gemini_selected", return_value=True), \
              mock.patch.object(detailed_notes, "get_llm", return_value=object()), \
              mock.patch.object(detailed_notes, "invoke_with_retry", side_effect=_fake_invoke_factory(calls)):
             result = detailed_notes.generate_detailed_notes(docs)

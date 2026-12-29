@@ -176,7 +176,8 @@ class TestSummaryFullLectureRoute(unittest.TestCase):
             prompts.append(prompt)
             return "# Full lecture summary"
 
-        with mock.patch("features.summarizer._gemini_summary_selected", return_value=True), \
+        with mock.patch.dict("os.environ", {"SUMMARY_FULL_LECTURE": "1"}), \
+             mock.patch("features.summarizer._gemini_summary_selected", return_value=True), \
              mock.patch("features.summarizer.prompt_fits_token_budget", return_value=True), \
              mock.patch("features.summarizer.get_llm", return_value=object()), \
              mock.patch("features.summarizer.invoke_with_retry", side_effect=fake_invoke):
@@ -187,13 +188,26 @@ class TestSummaryFullLectureRoute(unittest.TestCase):
             self.assertIn(f"FULL_MARKER_{index:03d}", prompts[0])
 
     def test_lecture_over_the_size_limit_uses_the_batched_pipeline(self):
-        with mock.patch.dict("os.environ", {"SUMMARY_FULL_MAX_CHARS": "20000"}), \
+        with mock.patch.dict("os.environ", {"SUMMARY_FULL_LECTURE": "1", "SUMMARY_FULL_MAX_CHARS": "20000"}), \
              mock.patch("features.summarizer._gemini_summary_selected", return_value=True), \
              mock.patch("features.summarizer.get_llm", return_value=object()), \
              mock.patch("features.summarizer.invoke_with_retry", side_effect=lambda _l, prompt, **kw: "# Interim" if "SECTION SOURCE MATERIAL" in prompt else "# Batched summary") as invoke:
             result = summarize(self._docs(), max_chars=2_500)
         self.assertEqual(result, "# Batched summary")
         self.assertGreater(invoke.call_count, 2)
+
+    def test_the_evidence_map_is_used_by_default_because_full_lecture_mode_is_opt_in(self):
+        prompts = []
+        with mock.patch.dict("os.environ", {}), \
+             mock.patch("features.summarizer._gemini_summary_selected", return_value=True), \
+             mock.patch("features.summarizer.get_llm", return_value=object()), \
+             mock.patch("features.summarizer.invoke_with_retry", side_effect=lambda _l, prompt, **kw: prompts.append(prompt) or "# From the map"):
+            os_environ = __import__("os").environ
+            os_environ.pop("SUMMARY_FULL_LECTURE", None)
+            result = summarize(self._docs(), source_map="THE_EVIDENCE_MAP")
+        self.assertEqual(result, "# From the map")
+        self.assertEqual(len(prompts), 1)
+        self.assertIn("THE_EVIDENCE_MAP", prompts[0])
 
     def test_full_lecture_can_be_switched_off_to_use_the_evidence_map(self):
         prompts = []

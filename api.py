@@ -658,7 +658,7 @@ def _full_lecture_generation_covers(docs: list) -> bool:
     from core.llm import get_task_provider, is_gemini_ready
 
     def enabled(name: str) -> bool:
-        return os.getenv(name, "1").strip().lower() not in {"0", "false", "no", "off"}
+        return os.getenv(name, "0").strip().lower() in {"1", "true", "yes", "on"}
 
     def limit(name: str, default: int, minimum: int, maximum: int) -> int:
         try:

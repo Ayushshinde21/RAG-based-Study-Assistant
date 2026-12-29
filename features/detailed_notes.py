@@ -163,12 +163,15 @@ def _gemini_section_tokens(batch: str) -> int:
 
 
 def _groq_section_tokens(prompt: str) -> int:
-    """Use whatever the per-minute token budget leaves, up to 2,200 tokens."""
+    """Output allowance per part: DETAILED_NOTES_SECTION_MAX_TOKENS (default 1,200), limited by
+    what the per-minute token budget leaves. Larger values give more detail but take longer,
+    because the Groq budget is spent on output tokens."""
+    cap = _bounded_setting("DETAILED_NOTES_SECTION_MAX_TOKENS", 1_200, 700, 2_200)
     try:
         room = get_task_token_budget("detailed_notes") - estimate_input_tokens(prompt) - 250
     except Exception:
-        return 1_500
-    return max(700, min(2_200, room))
+        return min(cap, 1_500)
+    return max(700, min(cap, room))
 
 
 # ── Wrap-up: title, overview, key terms, checklist, self-check questions ──────
@@ -293,7 +296,7 @@ def generate_detailed_notes(
     total_chars = sum(len(doc.page_content) for doc in readable_docs)
     full_lecture = (
         gemini
-        and _env_flag("DETAILED_NOTES_FULL_LECTURE", True)
+        and _env_flag("DETAILED_NOTES_FULL_LECTURE", False)
         and 0 < total_chars <= _bounded_setting("DETAILED_NOTES_FULL_MAX_CHARS", 400_000, 50_000, 1_500_000)
     )
 

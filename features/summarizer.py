@@ -738,10 +738,10 @@ def summarize(
 
     total_started = time.perf_counter()
 
-    # A summary written from the shared evidence map is a summary of a compressed
-    # top-50-chunk selection, so on the Gemini route read the complete lecture instead
-    # (Gemini's context window comfortably holds it). The map is then only a fallback.
-    if _gemini_summary_selected() and _env_flag("SUMMARY_FULL_LECTURE", True):
+    # Opt-in (SUMMARY_FULL_LECTURE=1): on the Gemini route read the complete lecture instead of
+    # the shared evidence map, which covers only the top-50 chunks. Better coverage, but one
+    # large request, so it is slower and uses far more tokens; the default stays on the fast path.
+    if _gemini_summary_selected() and _env_flag("SUMMARY_FULL_LECTURE", False):
         lecture_text = _full_lecture_text(docs)
         max_full_chars = _env_int("SUMMARY_FULL_MAX_CHARS", 250_000, 20_000, 800_000)
         if 0 < len(lecture_text) <= max_full_chars:
